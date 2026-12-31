@@ -351,6 +351,9 @@ to a request, so `state.last_error` is where its reason lives. SASL errors
 report the numeric without relaying potentially sensitive server text. A
 confirmed account loss or SASL refusal (904) on reconnect stops automatic
 retries. `status` and `disconnect` remain available in `terminal_error`.
+Some servers also return 904 under temporary load. Rather than guessing from
+free-form server text or exhausting a shared authentication budget, the gateway
+requires a fresh `irc.connect` after the problem clears.
 
 Autojoin waits for the server's own JOIN echo. A disconnect or loss of channel
 membership invalidates queued commands rather than replaying them on another

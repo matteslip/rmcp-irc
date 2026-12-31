@@ -1679,6 +1679,9 @@ impl AgentActor {
         if let Some(label) = &completion.label {
             self.command_labels.remove(label);
         }
+        let Some(sender) = self.pending_commands.remove(&completion.command_id) else {
+            return;
+        };
         let semantic_result = (!completion.replies.is_empty()).then(|| {
             completion
                 .replies
@@ -1687,7 +1690,7 @@ impl AgentActor {
                 .collect()
         });
         let result = CommandResult {
-            command_id: completion.command_id.clone(),
+            command_id: completion.command_id,
             agent_id: completion.agent_id,
             command: completion.command,
             outcome: completion.outcome,
@@ -1700,9 +1703,7 @@ impl AgentActor {
             warnings: completion.warnings,
             first_event_cursor,
         };
-        if let Some(sender) = self.pending_commands.remove(&completion.command_id) {
-            let _ = sender.send(Ok(result));
-        }
+        let _ = sender.send(Ok(result));
     }
 
     async fn drain_deferred(&mut self, framed: &mut IrcFramed) -> Result<()> {
@@ -2334,6 +2335,9 @@ impl AgentActor {
                 && let Some(id) = attribution.command_id()
                 && let Some(sender) = self.pending_commands.remove(id)
             {
+                if let Some(done) = self.correlator.cancel(id) {
+                    self.finish_command(done, None);
+                }
                 let _ = sender.send(Err(GatewayError::ResourceLimit(reason.into())));
             }
         }
@@ -4290,22 +4294,20 @@ impl AgentActor {
             return false;
         };
         let state = self.state.borrow();
-        // A live nickname identifies one connection even with shared SASL.
-        // On playback it may have changed hands; only trust the account tag.
-        let pair = if origin == EventOrigin::History {
-            state
-                .identity
-                .account
-                .as_deref()
-                .zip(source.account.as_deref())
-        } else {
-            state
-                .identity
-                .nickname
-                .as_deref()
-                .map(|nick| (nick, source.name.as_str()))
-        };
-        pair.is_some_and(|(own, sender)| self.isupport.case_mapping().same(own, sender))
+        let mapping = self.isupport.case_mapping();
+        // Multiple agents may share SASL. On playback the nickname may also have changed hands.
+        state
+            .identity
+            .nickname
+            .as_deref()
+            .is_some_and(|nick| mapping.same(nick, &source.name))
+            && (origin != EventOrigin::History
+                || state
+                    .identity
+                    .account
+                    .as_deref()
+                    .zip(source.account.as_deref())
+                    .is_some_and(|(own, sender)| mapping.same(own, sender)))
     }
 
     fn dcc_connect_timeout(&self) -> Duration {
@@ -4782,6 +4784,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_does_not_hide_another_connection_sharing_the_account_or_nickname() {
+        use tokio::io::AsyncWriteExt;
+        let (mut actor, mut framed, mut server) = recovery_fixture();
+        actor
+            .state
+            .send_modify(|s| s.identity.account = Some("shared".into()));
+        server.write_all(b":me JOIN #Room\r\n").await.unwrap();
+        actor
+            .restore_channels(&mut framed, MotdSource::Reconnect)
+            .await
+            .unwrap();
+        actor.recover_history(&mut framed).await.unwrap();
+        receive(&mut actor, &mut framed, ":s BATCH +p chathistory #Room").await;
+        for (nick, account, own) in [
+            ("Else", "shared", false),
+            ("Me", "other", false),
+            ("Me", "shared", true),
+        ] {
+            let line = format!("@batch=p;account={account} :{nick}!u@h PRIVMSG #Room :hello");
+            receive(&mut actor, &mut framed, &line).await;
+            assert_eq!(actor.journal.latest_event().unwrap().authored_by_me, own);
+        }
+        let watch = WatchFilter {
+            targets: BTreeSet::from(["#Room".into()]),
+            ..WatchFilter::default()
+        };
+        assert_eq!(actor.tally_activity(None, &[watch], 0).total, 2);
+    }
+
+    #[tokio::test]
     async fn taking_another_speakers_nickname_does_not_consume_their_message() {
         let (mut actor, mut framed, _) = recovery_fixture();
         receive(&mut actor, &mut framed, ":Else!u@host PRIVMSG #Room :hello").await;
@@ -5021,6 +5053,51 @@ mod tests {
         .await;
         assert!(actor.recovery.is_empty());
         assert!(actor.state.borrow().history_gaps.contains_key("#room"));
+    }
+
+    #[tokio::test]
+    async fn rejected_playback_releases_the_collector_before_disconnect() {
+        let (mut actor, mut framed, _peer) = recovery_fixture();
+        actor.correlator = Correlator::new(CorrelatorLimits {
+            max_active_batches: 1,
+            ..CorrelatorLimits::default()
+        });
+        for line in [
+            ":s CAP * NEW :labeled-response soju.im/search",
+            ":s CAP * ACK :labeled-response soju.im/search",
+        ] {
+            actor
+                .capabilities
+                .apply(&WireMessage::parse(line.into()).unwrap());
+        }
+        let request = ExecuteRequest {
+            message: OutboundMessage::new("SEARCH", vec!["in=#Room;text=test".into()]),
+            completion_mode: CompletionMode::Auto,
+            timeout: Duration::from_secs(1),
+        };
+        let (tx, rx) = oneshot::channel();
+        actor.execute(request, tx, &mut framed).await.unwrap();
+        let label = actor.command_labels.keys().next().unwrap().clone();
+        receive(
+            &mut actor,
+            &mut framed,
+            &format!("@label={label} :s BATCH +p soju.im/search"),
+        )
+        .await;
+        receive(
+            &mut actor,
+            &mut framed,
+            "@batch=p :a BATCH +m draft/multiline #Room",
+        )
+        .await;
+        assert!(matches!(
+            rx.await.unwrap(),
+            Err(GatewayError::ResourceLimit(_))
+        ));
+        assert_eq!(actor.correlator.pending_count(), 0);
+        assert!(actor.command_labels.is_empty());
+        assert!(actor.command_first_events.is_empty());
+        actor.reset_connection_protocol();
     }
 
     #[tokio::test]

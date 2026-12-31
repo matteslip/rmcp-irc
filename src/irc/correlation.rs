@@ -689,7 +689,7 @@ impl Correlator {
                                     && (expected_type != "draft/multiline"
                                         || (parent.is_none() && message.tag_value("label").is_none()
                                             && entry.echo.as_ref().is_some_and(|expected| {
-                                                self.matches_destination(expected, message, message.params.get(2))
+                                                self.matches_destination(expected, message, message.params.get(2), false)
                                             })))
                         )
                         .then(|| command_id.clone())
@@ -761,7 +761,7 @@ impl Correlator {
                         |expected| {
                             message.tag_value("label").is_none()
                                 && message.tag_value("batch").is_none()
-                                && self.matches_payload(expected, message)
+                                && self.matches_payload(expected, message, false)
                         },
                     )
                     || message.numeric().is_some_and(is_error_numeric)
@@ -794,10 +794,15 @@ impl Correlator {
         expected: &ExpectedEcho,
         line: &WireMessage,
         target: Option<&String>,
+        labeled: bool,
     ) -> bool {
-        line.prefix.is_some()
-            && self.nickname.is_some()
-            && self.is_own_echo(line)
+        let Some(prefix) = &line.prefix else {
+            return false;
+        };
+        // RFC 2811 +a masks even the sender's own echo. Only its label can identify it.
+        let masked = labeled && !expected.strict && prefix.raw == "anonymous!anonymous@anonymous.";
+        self.nickname.is_some()
+            && (self.is_own_echo(line) || masked)
             && expected
                 .message
                 .params
@@ -806,10 +811,26 @@ impl Correlator {
                 .is_some_and(|(sent, received)| self.case_mapping.same(sent, received))
     }
 
-    fn matches_payload(&self, expected: &ExpectedEcho, echo: &WireMessage) -> bool {
-        self.matches_destination(expected, echo, echo.params.first())
-            && echo.command.eq_ignore_ascii_case(&expected.message.command)
-            && echo.final_field(1) == expected.message.trailing
+    fn matches_payload(&self, expected: &ExpectedEcho, echo: &WireMessage, labeled: bool) -> bool {
+        if !self.matches_destination(expected, echo, echo.params.first(), labeled)
+            || !echo.command.eq_ignore_ascii_case(&expected.message.command)
+            || echo.final_field(1) != expected.message.trailing
+        {
+            return false;
+        }
+        // Without labels a TAGMSG has no text to distinguish it from a late echo.
+        if !expected.strict && (labeled || !echo.command.eq_ignore_ascii_case("TAGMSG")) {
+            return true;
+        }
+        expected
+            .message
+            .tags
+            .iter()
+            .filter(|tag| tag.key.starts_with('+'))
+            .all(|sent| {
+                let mut tags = echo.tags.iter().filter(|tag| tag.key == sent.key);
+                tags.next().is_some_and(|tag| tag.value == sent.value) && tags.next().is_none()
+            })
     }
 
     fn matches_echo(&self, entry: &PendingCommand, expected: &ExpectedEcho) -> bool {
@@ -851,7 +872,7 @@ impl Correlator {
         let [echo] = messages.as_slice() else {
             return false;
         };
-        if !self.matches_payload(expected, echo) {
+        if !self.matches_payload(expected, echo, label.is_some()) {
             return false;
         }
         if !expected.strict {
@@ -861,15 +882,6 @@ impl Correlator {
             && echo
                 .tag_value("msgid")
                 .is_some_and(|id| !id.is_empty() && !id.contains(char::is_whitespace))
-            && expected
-                .message
-                .tags
-                .iter()
-                .filter(|tag| tag.key.starts_with('+'))
-                .all(|sent| {
-                    let mut tags = echo.tags.iter().filter(|tag| tag.key == sent.key);
-                    tags.next().is_some_and(|tag| tag.value == sent.value) && tags.next().is_none()
-                })
     }
 
     fn finish(
@@ -1710,6 +1722,34 @@ mod tests {
         let result = collector.ingest(&parse(":Kuebiko PRIVMSG #chat :ok"));
         assert_eq!(result[0].outcome, CommandOutcome::Completed);
         assert_eq!(result[0].replies.len(), 1);
+    }
+
+    #[test]
+    fn an_unlabeled_tagmsg_does_not_consume_a_late_reply_to_another_parent() {
+        let message = OutboundMessage::new("TAGMSG", vec!["#chat".into()])
+            .with_tag("+reply", Some("second".into()));
+        let mut collector = collecting_send(message, false, false, None);
+        assert!(
+            collector
+                .ingest(&parse("@+reply=first;msgid=m1 :Kuebiko TAGMSG #chat"))
+                .is_empty()
+        );
+        let done = collector.ingest(&parse("@+reply=second;msgid=m2 :Kuebiko TAGMSG #chat"));
+        assert!(done[0].acknowledged);
+        assert_eq!(done[0].replies[0].tag_value("msgid"), Some("m2"));
+    }
+
+    #[test]
+    fn anonymous_channel_echo_is_only_sufficient_for_an_ordinary_labeled_send() {
+        let message = OutboundMessage::new("PRIVMSG", vec!["&chat".into()]).with_trailing("hello");
+        let masked = ":anonymous!anonymous@anonymous. PRIVMSG &chat :hello";
+        for strict in [false, true] {
+            let mut collector = collecting_send(message.clone(), false, strict, Some("cmd_s"));
+            let done = collector.ingest(&parse(&format!("@label=cmd_s;msgid=m {masked}")));
+            assert_eq!(done[0].acknowledged, !strict);
+        }
+        let mut collector = collecting_send(message, false, false, None);
+        assert!(collector.ingest(&parse(masked)).is_empty());
     }
 
     #[test]
