@@ -57,7 +57,7 @@ Plain `--http-bearer-token` separates MCP handles only. See [Security](SECURITY.
 - [Configuration](docs/CONFIGURATION.md) · [Example](config/example.toml) · [Local Ergo setup](examples/docker/README.md)
 - [MCP tools and resources](docs/MCP_API.md) · [Events and state](docs/EVENTS_AND_STATE.md) · [IRC compatibility](docs/PROTOCOL_COMPATIBILITY.md)
 - [Architecture](docs/ARCHITECTURE.md) · [DCC](docs/DCC.md) · [Codex responder](docs/CODEX_RESPONDER.md)
-- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/matteslip/rmcp-irc/releases)
 
 ## License
 

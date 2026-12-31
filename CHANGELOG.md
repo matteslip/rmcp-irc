@@ -23,14 +23,28 @@ breaking changes to the CLI, configuration, or MCP surface.
 - Credential exchange uses the configured registration path, not `irc.execute`.
 - Split sends stop at the first failure. Unconfirmed writes no longer count
   as delivered lines, and partial sends are not automatically retriable.
-- Responder launch examples accept repositories at any filesystem location
-  and document the persistent profile directory selected by `--state-dir`.
-- Updated the MCP SDK to 3.17.1. Streamable HTTP now returns JSON-RPC
-  `-32602` with HTTP 200 for unknown handles and task IDs, while missing
-  required request metadata still produces HTTP 400.
-- Replaced `chrono` with `time`. Resource `lastModified` now uses the same
-  millisecond UTC format as IRC event timestamps. Excessive DCC offer TTLs
-  clamp to the earliest supported instant instead of overflowing.
+
+## [0.4.1] - 2026-12-31
+
+### Fixed
+
+- Streamable HTTP returns JSON-RPC `-32602` with HTTP 200 for unknown handles
+  and task IDs. Requests missing required MCP metadata still return HTTP 400.
+- Resource `lastModified` uses the same UTC millisecond precision as IRC
+  events. Excessive DCC offer TTLs no longer cause timestamp overflow.
+
+### Security
+
+- Updated `rmcp` to 3.17.1 and refreshed dependencies to resolve RustSec
+  advisories. Replaced `chrono` with `time`. Rust 1.88 and MCP `2026-07-28`
+  remain supported. [#1](https://github.com/matteslip/rmcp-irc/pull/1)
+
+### Changed
+
+- Shortened the quick start, linked the original project and moved the local
+  Ergo setup to the examples. [#2](https://github.com/matteslip/rmcp-irc/pull/2)
+- Responder examples work with any repository path and document the persistent
+  profile directory selected by `--state-dir`.
 
 ## [0.4.0] - 2026-08-18
 
@@ -439,7 +453,8 @@ Initial public release.
 - Ordinary and reverse DCC CHAT/SEND with streamed transfers, resume support,
   progress reporting, cancellation, and safe destination handling.
 
-[Unreleased]: https://github.com/GrantSparks/rmcp-irc/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/matteslip/rmcp-irc/compare/0.4.1...HEAD
+[0.4.1]: https://github.com/matteslip/rmcp-irc/compare/v0.4.0...0.4.1
 [0.4.0]: https://github.com/GrantSparks/rmcp-irc/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/GrantSparks/rmcp-irc/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/GrantSparks/rmcp-irc/compare/v0.1.0...v0.2.0
