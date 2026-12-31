@@ -1,54 +1,56 @@
 //! UTC timestamps serialized as RFC 3339 with millisecond precision.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, str::FromStr, time::Duration};
 
-use chrono::{DateTime, ParseError, SecondsFormat, Utc};
 use schemars::{JsonSchema, Schema, json_schema};
 use serde::{Deserialize, Serialize};
+use time::{
+    OffsetDateTime, SignedDuration, UtcDateTime, format_description::well_known::Rfc3339,
+    macros::format_description,
+};
 
 /// A UTC instant rendered as stable millisecond RFC 3339 text.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Timestamp(DateTime<Utc>);
+pub struct Timestamp(UtcDateTime);
 
 impl Timestamp {
     /// The furthest instant this representation can carry.
-    ///
-    /// A sentinel for a deadline that a configured duration pushed past the end
-    /// of the calendar. Adding an unbounded duration to `now` is the kind of
-    /// arithmetic chrono answers with a panic, and no configuration value is
-    /// worth aborting a connection over: a deadline that far away is never
-    /// reached, which is exactly what an absurd configured delay asked for.
-    pub const MAX: Self = Self(DateTime::<Utc>::MAX_UTC);
+    pub const MAX: Self = Self(UtcDateTime::MAX);
 
     /// Current UTC time.
     pub fn now() -> Self {
-        Self(Utc::now())
+        Self(UtcDateTime::now())
     }
 
-    /// This instant advanced by `delta`, clamped to [`Self::MAX`] rather than
-    /// overflowing.
-    pub fn saturating_add(self, delta: chrono::TimeDelta) -> Self {
-        self.0.checked_add_signed(delta).map_or(Self::MAX, Self)
+    /// Advance a deadline without overflowing on operator-supplied delays.
+    pub fn saturating_add(self, delta: Duration) -> Self {
+        SignedDuration::try_from(delta)
+            .map_or(Self::MAX, |delta| Self(self.0.saturating_add(delta)))
     }
 
-    /// Wrap an existing instant.
-    pub const fn from_datetime(value: DateTime<Utc>) -> Self {
-        Self(value)
+    /// Compute an expiry cutoff, clamping an excessive TTL to the earliest instant.
+    pub fn saturating_sub(self, delta: Duration) -> Self {
+        let delta = SignedDuration::try_from(delta).unwrap_or(SignedDuration::MAX);
+        Self(self.0.saturating_sub(delta))
     }
 
-    /// The underlying instant.
-    pub const fn as_datetime(self) -> DateTime<Utc> {
-        self.0
+    /// Unix epoch seconds for topic metadata.
+    pub fn unix_seconds(self) -> i64 {
+        self.0.unix_timestamp()
     }
 
     /// Build an instant from Unix epoch seconds, as used by `RPL_TOPICWHOTIME`.
     pub fn from_unix_seconds(seconds: i64) -> Option<Self> {
-        DateTime::from_timestamp(seconds, 0).map(Self)
+        UtcDateTime::from_unix_timestamp(seconds).ok().map(Self)
     }
 
     /// Stable millisecond RFC 3339 rendering, as used on the wire.
     pub fn to_rfc3339(self) -> String {
-        self.0.to_rfc3339_opts(SecondsFormat::Millis, true)
+        self.0
+            .format(format_description!(
+                "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+            ))
+            .expect("UTC provides every date and time component")
     }
 }
 
@@ -59,22 +61,14 @@ impl fmt::Display for Timestamp {
 }
 
 impl FromStr for Timestamp {
-    type Err = ParseError;
+    type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        DateTime::parse_from_rfc3339(value).map(|value| Self(value.with_timezone(&Utc)))
-    }
-}
-
-impl From<DateTime<Utc>> for Timestamp {
-    fn from(value: DateTime<Utc>) -> Self {
-        Self(value)
-    }
-}
-
-impl From<Timestamp> for DateTime<Utc> {
-    fn from(value: Timestamp) -> Self {
-        value.0
+        OffsetDateTime::parse(value, &Rfc3339)
+            .map_err(|_| "invalid RFC 3339 timestamp")?
+            .checked_to_utc()
+            .map(Self)
+            .ok_or("timestamp outside the UTC range")
     }
 }
 
@@ -120,6 +114,29 @@ mod tests {
     }
 
     #[test]
+    fn submillisecond_precision_is_lost_only_on_the_wire() {
+        let instant: Timestamp = "1970-01-01T00:59:59.999999999+01:00"
+            .parse()
+            .expect("parse");
+        assert_eq!(instant.unix_seconds(), -1);
+        assert_eq!(instant.to_rfc3339(), "1969-12-31T23:59:59.999Z");
+        assert_eq!(
+            instant
+                .saturating_add(Duration::from_nanos(1))
+                .unix_seconds(),
+            0
+        );
+    }
+
+    #[test]
+    fn oversized_offer_ttls_clamp_instead_of_panicking() {
+        let now = Timestamp::now();
+        for ttl in [Duration::from_millis(u64::MAX), Duration::MAX] {
+            assert_eq!(now.saturating_sub(ttl), Timestamp(UtcDateTime::MIN));
+        }
+    }
+
+    #[test]
     fn timestamps_round_trip_through_serde() {
         let original = Timestamp::now();
         let json = serde_json::to_string(&original).expect("serialize");
@@ -147,6 +164,8 @@ mod tests {
     #[test]
     fn a_malformed_instant_is_refused() {
         assert!("not a time".parse::<Timestamp>().is_err());
+        assert!("2026-08-17T01:02:03Z[UTC]".parse::<Timestamp>().is_err());
+        assert!("9999-12-31T23:59:59-01:00".parse::<Timestamp>().is_err());
         assert!(serde_json::from_str::<Timestamp>("\"2026-13-45T99:99:99Z\"").is_err());
     }
 }

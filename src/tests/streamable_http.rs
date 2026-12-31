@@ -415,11 +415,8 @@ async fn scheduled_attention_checks_are_ordinary_strict_stateless_requests() {
         Envelope::tool_call("irc.attention.check", arguments),
     )
     .await;
-    assert_eq!(
-        complete_status,
-        axum::http::StatusCode::BAD_REQUEST,
-        "{complete}"
-    );
+    assert_eq!(complete_status, axum::http::StatusCode::OK, "{complete}");
+    assert_eq!(complete["error"]["code"], -32602, "{complete}");
     assert!(
         complete["error"]["message"]
             .as_str()
@@ -844,7 +841,7 @@ async fn a_restarted_process_does_not_recognize_the_task_ids_it_issued() {
         authorized(task_request("tasks/get", &task_id), Some("mine")),
     )
     .await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{forgotten}");
+    assert_eq!(status, axum::http::StatusCode::OK, "{forgotten}");
     assert_eq!(forgotten["error"]["code"], -32602, "{forgotten}");
     assert_eq!(
         forgotten["error"]["message"],

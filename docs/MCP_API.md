@@ -76,6 +76,10 @@ authoritative for IRC accounts, channel privileges, and command policy.
 ## Errors and command outcomes
 
 Malformed JSON-RPC or an unknown MCP method/tool is an MCP/JSON-RPC error.
+On Streamable HTTP, missing or malformed required `_meta` fields produce HTTP
+400. With valid metadata, an unknown agent or task ID produces HTTP 200 with a
+JSON-RPC `-32602` error; clients must inspect the response body.
+
 Everything that reaches a tool — including arguments the advertised input schema
 rejects — is answered in band, as a result with `isError: true`.
 
@@ -1056,8 +1060,8 @@ The Tasks extension adds a separate later-input case: a task may become
 `subscriptions/listen` stream by adding its ID to `taskIds`. That still is not
 an ambient event bus. It is state for one long-running request that cannot
 continue without an answer. This server's task-augmented DCC calls settle their
-current MRTR decisions before task creation, and rmcp 3.1.2 currently exposes
-their later status by `tasks/get` polling because it does not yet route
+current MRTR decisions before task creation, and the server exposes their
+later status by `tasks/get` polling because the SDK does not yet route
 `taskIds`/`notifications/tasks` through `subscriptions/listen`. Do not create a
 never-ending attention task or turn IRC messages into fake elicitation merely
 to use this mechanism.

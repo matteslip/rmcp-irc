@@ -1,5 +1,8 @@
 # Releasing rmcp-irc
 
+These instructions apply to upstream only. This fork sets `publish = false`
+and does not publish to crates.io.
+
 Publication to crates.io is irreversible. Run a release only from a clean
 `main` commit whose pull request passed every required CI job.
 

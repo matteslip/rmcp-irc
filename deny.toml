@@ -12,5 +12,10 @@ allow = [
     "Unicode-3.0",
 ]
 
+[[licenses.exceptions]]
+name = "foldhash"
+version = "=0.2.0"
+allow = ["Zlib"]
+
 [sources]
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

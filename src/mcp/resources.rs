@@ -154,9 +154,7 @@ impl ResourceDescriptor {
         let mut annotations = Annotations::default()
             .with_audience(self.audience.to_vec())
             .with_priority(self.priority);
-        if let Some(last_modified) = self.last_modified {
-            annotations = annotations.with_timestamp(last_modified.into());
-        }
+        annotations.last_modified = self.last_modified.map(Timestamp::to_rfc3339);
         Resource::new(self.uri, self.name)
             .with_title(self.title)
             .with_description(self.description)
@@ -794,6 +792,21 @@ mod tests {
         // Names stay unique per agent so a client can key on them.
         assert_ne!(inbox.name, wire.name);
         assert!(inbox.name.starts_with(agent.as_str()));
+    }
+
+    #[test]
+    fn resource_freshness_uses_the_state_timestamp_or_is_omitted() {
+        let uri = AgentResourceUri {
+            agent_id: AgentId::new(),
+            kind: ResourceKind::Status,
+        };
+        let modified = "2026-08-17T10:00:00.123+02:00".parse().expect("timestamp");
+        let annotations = |instant| describe(&uri, instant).into_resource().annotations.unwrap();
+        assert_eq!(
+            annotations(Some(modified)).last_modified.as_deref(),
+            Some("2026-08-17T08:00:00.123Z")
+        );
+        assert!(annotations(None).last_modified.is_none());
     }
 
     #[test]

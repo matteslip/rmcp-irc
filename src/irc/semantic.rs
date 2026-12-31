@@ -665,10 +665,11 @@ impl Ctcp {
         if body.is_empty() {
             return None;
         }
-        let (command, arguments) = body.split_once(' ').map_or_else(
-            || (body, None),
-            |(command, arguments)| (command, Some(arguments.to_owned())),
-        );
+        let (command, arguments) = body
+            .split_once(' ')
+            .map_or((body, None), |(command, arguments)| {
+                (command, Some(arguments.to_owned()))
+            });
         Some(Self {
             command: command.to_ascii_uppercase(),
             arguments,
