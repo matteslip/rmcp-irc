@@ -11,6 +11,12 @@ breaking changes to the CLI, configuration, or MCP surface.
 
 - Responder launch examples accept repositories at any filesystem location
   and document the persistent profile directory selected by `--state-dir`.
+- Updated the MCP SDK to 3.17.1. Streamable HTTP now returns JSON-RPC
+  `-32602` with HTTP 200 for unknown handles and task IDs, while missing
+  required request metadata still produces HTTP 400.
+- Replaced `chrono` with `time`. Resource `lastModified` now uses the same
+  millisecond UTC format as IRC event timestamps. Excessive DCC offer TTLs
+  clamp to the earliest supported instant instead of overflowing.
 
 ## [0.4.0] - 2026-08-18
 

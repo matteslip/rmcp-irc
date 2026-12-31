@@ -656,8 +656,7 @@ fn scheduled_attempt_at(now: Timestamp, delay: Duration) -> Option<Timestamp> {
     if delay.is_zero() {
         return None;
     }
-    let millis = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
-    Some(now.saturating_add(chrono::Duration::milliseconds(millis)))
+    Some(now.saturating_add(delay))
 }
 
 #[derive(Debug)]
@@ -1608,12 +1607,8 @@ impl AgentActor {
         for completion in self.correlator.tick(self.elapsed_ms()) {
             self.finish_command(completion, None);
         }
-        let cutoff = Timestamp::from_datetime(
-            Timestamp::now().as_datetime()
-                - chrono::Duration::milliseconds(
-                    i64::try_from(self.config.dcc.offer_ttl_ms).unwrap_or(i64::MAX),
-                ),
-        );
+        let cutoff =
+            Timestamp::now().saturating_sub(Duration::from_millis(self.config.dcc.offer_ttl_ms));
         let expired: Vec<_> = self
             .dcc
             .list()

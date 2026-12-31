@@ -6,7 +6,7 @@ use anyhow::{Context, bail, ensure};
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt,
     model::{
-        CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
+        CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
         ServerNotification, SubscriptionFilter,
     },
     service::{RoleClient, RunningService, Subscription},
@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::state::{Cursor, StoredSubscriptionFilter};
 
-type Service = RunningService<RoleClient, ClientInfo>;
+type Service = RunningService<RoleClient, ClientConfig>;
 
 /// Connected MCP peer. Dropping it stops all subscription streams.
 pub struct McpSession {
@@ -45,7 +45,7 @@ impl McpSession {
             config = config.auth_header(token.to_owned());
         }
         let transport = StreamableHttpClientTransport::from_config(config);
-        let client = ClientInfo::new(
+        let client = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("irc-codex-responder", env!("CARGO_PKG_VERSION")),
         )

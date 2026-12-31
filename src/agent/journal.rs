@@ -1,6 +1,9 @@
 //! Bounded, cursor-addressed event storage for one agent actor.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::Duration,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -785,7 +788,7 @@ pub enum JournalError {
 /// retained-record budget. Because each report carries the loss accumulated
 /// since the previous one, throttling changes the cadence of the warning and
 /// never the numbers a client reads out of it.
-pub const PRESSURE_REPORT_INTERVAL_MS: i64 = 10_000;
+pub const PRESSURE_REPORT_INTERVAL_MS: u64 = 10_000;
 
 /// Bounded journal with wake-up notifications but no per-reader state.
 #[derive(Debug)]
@@ -910,8 +913,7 @@ impl EventJournal {
             return None;
         }
         if let Some(reported_at) = self.reported_at
-            && now.as_datetime() - reported_at.as_datetime()
-                < chrono::Duration::milliseconds(PRESSURE_REPORT_INTERVAL_MS)
+            && now < reported_at.saturating_add(Duration::from_millis(PRESSURE_REPORT_INTERVAL_MS))
         {
             return None;
         }
@@ -1307,8 +1309,8 @@ mod tests {
     }
 
     /// Offset a fixture instant, so the rate-limit tests never touch the clock.
-    fn later(base: Timestamp, milliseconds: i64) -> Timestamp {
-        Timestamp::from_datetime(base.as_datetime() + chrono::Duration::milliseconds(milliseconds))
+    fn later(base: Timestamp, milliseconds: u64) -> Timestamp {
+        base.saturating_add(Duration::from_millis(milliseconds))
     }
 
     #[test]

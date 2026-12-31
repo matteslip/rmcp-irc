@@ -1,7 +1,7 @@
 # rmcp-irc
 
 [![Crates.io](https://img.shields.io/crates/v/rmcp-irc.svg)](https://crates.io/crates/rmcp-irc)
-[![CI](https://github.com/GrantSparks/rmcp-irc/actions/workflows/ci.yml/badge.svg)](https://github.com/GrantSparks/rmcp-irc/actions/workflows/ci.yml)
+[![CI](https://github.com/matteslip/rmcp-irc/actions/workflows/ci.yml/badge.svg)](https://github.com/matteslip/rmcp-irc/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/rmcp-irc.svg)](#license)
 [![Minimum Rust Version](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 
@@ -199,7 +199,7 @@ internal-only Docker network: Ergo is reachable by attached containers as
 
 Clone the repository, then run the setup once from its root:
 
-    git clone https://github.com/GrantSparks/rmcp-irc.git
+    git clone https://github.com/matteslip/rmcp-irc.git
     cd rmcp-irc
     mkdir -p .local/ergo
     cp examples/docker/ergo/* .local/ergo/
@@ -245,11 +245,12 @@ single-container image carrying Ergo and the gateway together:
 
 ### Install and start the gateway
 
-Install the `irc-mcp` binary from crates.io:
+Install `irc-mcp` from a checkout of this fork. The package on crates.io is
+from the upstream project.
 
-    cargo install rmcp-irc --locked
+    cargo install --path . --locked
 
-Or build it from a checkout:
+Or build it without installing:
 
     cargo build --release --locked
 

@@ -22,7 +22,7 @@ use rmcp::{
         ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams, PromptMessage,
         ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
         Reference, Resource, ResourceContents, ResourceTemplate, Role, ServerCapabilities,
-        ServerInfo, SubscriptionFilter, TASKS_EXTENSION_ID, UpdateTaskParams,
+        ServerConfig, SubscriptionFilter, TASKS_EXTENSION_ID, UpdateTaskParams,
     },
     prompt, prompt_handler, prompt_router,
     service::{RequestContext, RoleServer, SubscriptionContext},
@@ -2523,8 +2523,8 @@ impl IrcMcpService {
 #[tool_handler(router = self.tool_router)]
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for IrcMcpService {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_prompts()
@@ -2535,8 +2535,6 @@ impl ServerHandler for IrcMcpService {
                 .enable_tasks()
                 .build(),
         )
-        // `ServerInfo::new` defaults to whichever revision the SDK calls
-        // latest, which trails the one this server implements.
         .with_protocol_version(ProtocolVersion::V_2026_07_28)
         .with_server_info(Implementation::new(
             env!("CARGO_PKG_NAME"),
@@ -4365,7 +4363,7 @@ fn topic_reply(result: &CommandResult) -> (Option<String>, Option<String>, Optio
                 set_at = reply
                     .tag_value("time")
                     .and_then(|value| value.parse::<Timestamp>().ok())
-                    .map(|time| time.as_datetime().timestamp())
+                    .map(Timestamp::unix_seconds)
                     .and_then(|seconds| u64::try_from(seconds).ok())
                     .or(set_at);
             }
@@ -4579,7 +4577,7 @@ fn history_message(
 fn history_anchor(anchor: &HistoryAnchor) -> Result<String, GatewayError> {
     match anchor {
         HistoryAnchor::Timestamp(value) => {
-            chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+            value.parse::<Timestamp>().map_err(|_| {
                 GatewayError::InvalidMessage(
                     "history timestamp must be a valid RFC 3339 value".into(),
                 )

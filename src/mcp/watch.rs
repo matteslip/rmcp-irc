@@ -822,8 +822,7 @@ impl WatchRegistry {
     }
 
     fn expiry_after(&self, now: Timestamp) -> Timestamp {
-        let millis = i64::try_from(self.limits.time_to_live.as_millis()).unwrap_or(i64::MAX);
-        now.saturating_add(chrono::Duration::milliseconds(millis))
+        now.saturating_add(self.limits.time_to_live)
     }
 }
 

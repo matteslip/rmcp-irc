@@ -110,16 +110,10 @@ impl std::fmt::Debug for RequestStateSealer {
 
 impl RequestStateSealer {
     /// Mint a sealer with a fresh 256-bit process-local key.
-    ///
-    /// Two version-4 UUIDs supply the entropy: each is 122 random bits from the
-    /// same generator the gateway already trusts for handles, and a key is only
-    /// ever compared against itself.
     pub fn generate() -> Self {
-        let mut key = [0_u8; 32];
-        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let key = rand::random::<[u8; RequestStateCodec::MIN_KEY_LENGTH]>();
         Self {
-            codec: RequestStateCodec::new(key.to_vec()),
+            codec: RequestStateCodec::try_new(key).expect("key is the SDK's minimum length"),
         }
     }
 

@@ -6,7 +6,8 @@ rust-version = "1.88"
 authors = ["Grant Sparks <grant@grafton.ai>"]
 description = "Relay IRC server sessions via MCP for native LLM collaboration"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/GrantSparks/rmcp-irc"
+repository = "https://github.com/matteslip/rmcp-irc"
+publish = false
 homepage = "https://www.grafton.ai"
 categories = ["command-line-utilities", "network-programming"]
 keywords = ["mcp", "irc", "ircv3", "gateway", "ergo"]
@@ -48,14 +49,13 @@ anyhow = "1.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23"
 bytes = "1.11"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 fs2 = { version = "0.4", optional = true }
 ircv3_parse = "4.0.0"
 percent-encoding = "2.3"
 rand = "0.10"
-rmcp = { version = "~3.1.2", default-features = false, features = [
+rmcp = { version = "~3.17.1", default-features = false, features = [
     "macros",
     "request-state",
     "server",
@@ -69,6 +69,7 @@ secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+time = { version = "0.3.55", features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1.52", features = [
     "io-util",
     "fs",
@@ -101,7 +102,7 @@ rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 # without this the guarantee would be untested. Default features are off: the
 # remote-reference resolvers pull in an HTTP client, and every schema here is
 # self-contained.
-jsonschema = { version = "0.49.9", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 proptest = "1.7"
 tempfile = "3.23"
 # Drives the real Streamable HTTP router in-process, so protocol-level tests
