@@ -166,6 +166,7 @@ fn a_query_correlates_its_replies_and_projects_the_events() {
             command: "WHOIS".into(),
             label: Some("cmd_whois".into()),
             response: spec_for("WHOIS").expect("WHOIS").response,
+            echo: None,
             written: false,
             deadline_ms: 30_000,
             warnings: Vec::new(),

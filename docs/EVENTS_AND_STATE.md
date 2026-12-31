@@ -331,15 +331,15 @@ After initial registration and on every reconnect, the actor:
 1. completes nickname conflict handling before readiness;
 2. collects and publishes the current MOTD;
 3. restores remembered joins where possible;
-4. resynchronizes channel membership, topics, and modes with explicit queries;
+4. uses the server's JOIN snapshot and requests missing state and channel modes;
 5. requests missed history using the best advertised mechanism;
 6. marks recovered events as history and deduplicates exact server message IDs
    against live/reconnect playback;
 7. updates affected resources and emits wake-up notifications.
 
-Initial `irc.connect` waits for registration and MOTD completion, but initial
-joins and full state resynchronization must not delay its MOTD result
-indefinitely. On socket loss, the existing actor remains published in a
+Initial `irc.connect` waits for registration, MOTD and the requested JOINs,
+all bounded by the connect deadline. Auxiliary queries and history may still
+be in flight at readiness. On socket loss the actor remains published in a
 `reconnecting` state and uses bounded exponential backoff.
 
 Degradation is relay state, not a log line. Every transition journals a
@@ -347,15 +347,36 @@ Degradation is relay state, not a log line. Every transition journals a
 reconnecting, `state.reconnect` publishes the `attempt` count, the chosen
 `delay_ms`, and `next_attempt_at`, the instant the relay will try again; both
 time fields clear once the connection is ready. A failed reconnect never returns
-to a request, so `state.last_error` is where its reason lives: it names the SASL
-failure numeric together with the server's own explanation, and the nickname
-candidates a registration attempt exhausted.
+to a request, so `state.last_error` is where its reason lives. SASL errors
+report the numeric without relaying potentially sensitive server text. A
+confirmed account loss or SASL refusal (904) on reconnect stops automatic
+retries. `status` and `disconnect` remain available in `terminal_error`.
+
+Autojoin waits for the server's own JOIN echo. A disconnect or loss of channel
+membership invalidates queued commands rather than replaying them on another
+connection. Recovery requests bounded pages of CHATHISTORY per rejoined channel,
+using message IDs in preference to timestamps. Ephemeral TAGMSG traffic does
+not replace the anchor. When continuity cannot be established, consult
+`state.history_gaps` (keyed by folded channel) and the `connection.lifecycle`
+event with `semantic.history_gap`. An empty AFTER without an end marker
+triggers a check of the latest page (at most 100 messages). If the anchor
+is missing, that page is a partial recovery; request older retained messages
+explicitly with `before`. The gap status describes the current connection,
+not a durable read marker.
 
 Deduplication is a reconnect-recovery rule, not an explicit-query filter.
 Every `irc.history` call projects its complete correlated reply batch into that
 call's typed `events`, including message IDs already observed live or returned
 by an earlier explicit history call. Concurrent history calls select events by
 their owning `command_id`; they never share a cursor-only projection window.
+`irc.search` also produces history events. Explicit playback is not new activity
+for unread hints or attention. It does not update channel membership, advance
+recovery anchors, or initiate CTCP/DCC responses.
+
+For multiline messages, the original BATCH and payload frames remain in the
+wire journal. The closing frame carries the complete semantic message once;
+`semantic.msgid` and `semantic.reply_to` refer to the logical publication.
+Compact transcripts and attention results include the same references.
 
 ## Resource notification contract
 

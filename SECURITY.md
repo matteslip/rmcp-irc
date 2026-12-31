@@ -3,10 +3,10 @@
 Supported releases and the current `main` branch receive security fixes.
 
 `rmcp-irc` is intended for trusted local or internal-network MCP clients. On
-Streamable HTTP, optional `--http-bearer-token` credentials separate callers
-into isolated owners; beyond that the gateway provides no agent ACLs, command
-allowlists, channel policy, or DCC peer authorization. The configured Ergo
-server controls IRC permissions.
+Streamable HTTP, bearer credentials separate callers into isolated owners.
+[HTTP profiles](docs/CONFIGURATION.md#http-profiles) also separate their SASL
+accounts. Neither mode provides a command allowlist, channel policy, DCC peer
+authorization, or host filesystem isolation. The IRC server controls IRC permissions.
 
 The gateway validates IRC framing, bounds memory and direct-session resources,
 redacts configured credentials, and requires explicit DCC file-conflict
@@ -32,8 +32,11 @@ after an IRC write.
 ## Deployment notes
 
 - Bind Streamable HTTP only to the intended trusted network.
-- On shared Streamable HTTP, configure one or more `--http-bearer-token`
-  credentials; without them every caller shares one trusted local owner.
+- On shared Streamable HTTP, configure `mcp.profiles` or `--http-bearer-token`;
+  without either, every caller shares one trusted local owner.
+- An IRC account identifies an account, not necessarily a human. Do not mix
+  automated accounts with deployments that treat all registered users as
+  trusted operators, including the default Codex responder workflow.
 - Use plain TCP or TLS according to the configured Ergo endpoint.
 - Put optional PASS/SASL values in environment variables referenced by the
   configuration file.

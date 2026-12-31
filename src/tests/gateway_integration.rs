@@ -641,14 +641,20 @@ async fn reconnect_keeps_the_stream_refreshes_motd_and_requests_history_after_th
     let recovery = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let line = lines.recv().await.expect("captured reconnect line");
-            if line.starts_with("CHATHISTORY AFTER #forge") {
-                return line;
+            let request = WireMessage::parse(Bytes::from(line)).expect("IRC request");
+            if request.command == "CHATHISTORY"
+                && request
+                    .params
+                    .starts_with(&["AFTER".into(), "#forge".into()])
+            {
+                return request;
             }
         }
     })
     .await
     .expect("history recovery command");
-    assert!(recovery.contains("msgid=echo-Brigid"));
+    assert!(recovery.tag_value("label").is_some());
+    assert_eq!(recovery.params[2], "msgid=echo-Brigid");
 
     let recovered = tokio::time::timeout(Duration::from_secs(2), async {
         loop {

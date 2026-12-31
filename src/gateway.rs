@@ -18,7 +18,7 @@ use crate::{
         },
         journal::{CursorQuery, EventCursor, EventFilter, EventPage, EventVerbosity, RecentQuery},
     },
-    config::{ClientIdentity, Config},
+    config::{ClientIdentity, Config, SaslConfig},
     dcc::{
         confine::ReceiveChoice,
         session::{DccKind, DccSession, DccSessionId, DccState},
@@ -34,7 +34,7 @@ use crate::{
     },
     mcp::{
         activity::{ActivityHint, ActivityPreference},
-        authorization::{OwnerId, not_authorized},
+        authorization::{CallerPolicy, OwnerId, not_authorized},
         confirm_action::RedeemedConfirmations,
         conversation::CompactEvent,
         mrtr::RequestStateSealer,
@@ -157,6 +157,7 @@ pub struct SubscriptionCoverage {
 #[derive(Debug)]
 pub struct Gateway {
     config: Arc<Config>,
+    accounts: BTreeMap<OwnerId, SaslConfig>,
     agents: RwLock<BTreeMap<AgentId, OwnedAgent>>,
     capacity: Arc<Semaphore>,
     resource_updates: broadcast::Sender<String>,
@@ -183,6 +184,7 @@ impl Gateway {
         let watches = Arc::new(WatchRegistry::new(watch_limits, resource_updates.clone()));
         Self {
             config: Arc::new(config),
+            accounts: BTreeMap::new(),
             agents: RwLock::new(BTreeMap::new()),
             capacity,
             resource_updates,
@@ -192,6 +194,35 @@ impl Gateway {
             redeemed_confirmations: RedeemedConfirmations::default(),
             tasks: TaskLedger::new(),
         }
+    }
+
+    /// Build the HTTP caller policy and its matching upstream identities together.
+    pub fn for_http(config: Config, legacy_tokens: &[String]) -> Result<(Self, CallerPolicy)> {
+        let mut gateway = Self::new(config);
+        let callers = if let Some(profiles) = &gateway.config.mcp.profiles {
+            if !legacy_tokens.is_empty() {
+                return Err(GatewayError::Configuration(
+                    "mcp.profiles cannot be combined with --http-bearer-token".into(),
+                ));
+            }
+            let (callers, accounts) = CallerPolicy::profiled_http(profiles)?;
+            gateway.accounts = accounts;
+            callers
+        } else {
+            if gateway
+                .config
+                .irc
+                .sasl
+                .as_ref()
+                .is_some_and(|sasl| sasl.bootstrap)
+            {
+                return Err(GatewayError::Configuration(
+                    "HTTP account bootstrap requires mcp.profiles".into(),
+                ));
+            }
+            CallerPolicy::http(legacy_tokens)
+        };
+        Ok((gateway, callers))
     }
 
     /// Shorten the task retention window.
@@ -324,6 +355,13 @@ impl Gateway {
     ) -> Result<ConnectedAgent> {
         validate_identity_field(request.username.as_deref(), "username", false)?;
         validate_identity_field(request.real_name.as_deref(), "real name", true)?;
+        let sasl = if self.config.mcp.profiles.is_some() {
+            Some(self.accounts.get(&owner).cloned().ok_or_else(|| {
+                GatewayError::Configuration("no IRC account bound to this caller".into())
+            })?)
+        } else {
+            self.config.irc.sasl.clone()
+        };
         let activity = request.activity;
         let permit = self
             .capacity
@@ -349,6 +387,7 @@ impl Gateway {
             .chain(request.channels)
             .collect();
         let registration = RegistrationRequest {
+            sasl,
             nickname: request.nickname,
             nickname_fallbacks: request.nickname_fallbacks,
             nick_conflict_policy: request.nick_conflict_policy,

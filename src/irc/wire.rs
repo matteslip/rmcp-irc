@@ -374,8 +374,16 @@ impl OutboundMessage {
 
     /// Validate and encode a complete IRC line including CRLF.
     pub fn encode(&self, budget: LineBudget) -> Result<Bytes, WireEncodeError> {
+        self.encode_with_tags(budget, &[])
+    }
+
+    pub(super) fn encode_with_tags(
+        &self,
+        budget: LineBudget,
+        managed: &[Tag],
+    ) -> Result<Bytes, WireEncodeError> {
         validate_command(&self.command)?;
-        let tag_section = self.encode_tags()?;
+        let tag_section = self.encode_tags(managed)?;
         if tag_section.len() > budget.max_tag_bytes {
             return Err(WireEncodeError::TagsTooLong {
                 actual: tag_section.len(),
@@ -426,15 +434,20 @@ impl OutboundMessage {
         overhead + 2
     }
 
-    fn encode_tags(&self) -> Result<String, WireEncodeError> {
-        if self.tags.is_empty() {
+    fn encode_tags(&self, managed: &[Tag]) -> Result<String, WireEncodeError> {
+        if self.tags.is_empty() && managed.is_empty() {
             return Ok(String::new());
         }
-        let mut keys = HashSet::with_capacity(self.tags.len());
+        let mut keys = HashSet::with_capacity(self.tags.len() + managed.len());
         let mut output = String::from("@");
-        for (index, tag) in self.tags.iter().enumerate() {
+        for (index, tag) in managed.iter().chain(&self.tags).enumerate() {
             validate_tag_key(&tag.key)?;
-            if matches!(tag.key.as_str(), "label" | "batch") {
+            if index >= managed.len()
+                && matches!(
+                    tag.key.as_str(),
+                    "label" | "batch" | "draft/multiline-concat"
+                )
+            {
                 return Err(WireEncodeError::ReservedTag(tag.key.clone()));
             }
             if !keys.insert(tag.key.as_str()) {
@@ -456,9 +469,6 @@ impl OutboundMessage {
 }
 
 /// Encode a gateway-owned correlation tag alongside caller tags.
-///
-/// The encoder rejects `label` and `batch` from callers because the gateway
-/// owns them; this is the only path that may add them.
 pub fn encode_with_label(
     message: &OutboundMessage,
     label: Option<&str>,
@@ -471,18 +481,7 @@ pub fn encode_with_label(
     if label.is_empty() || label.len() > MAX_LABEL_BYTES {
         return Err(WireEncodeError::InvalidLabel(label.to_owned()));
     }
-    let mut prefixed = message.clone();
-    prefixed.tags.insert(
-        0,
-        Tag {
-            key: "__label".into(),
-            value: Some(label.to_owned()),
-            raw_value: None,
-        },
-    );
-    let encoded = prefixed.encode(budget)?;
-    let text = String::from_utf8(encoded.to_vec()).map_err(|_| WireEncodeError::LabelEncoding)?;
-    Ok(Bytes::from(text.replacen("@__label=", "@label=", 1)))
+    message.encode_with_tags(budget, &[Tag::new("label", Some(label.to_owned()))])
 }
 
 /// Largest correlation label the gateway will generate or accept.
@@ -535,7 +534,8 @@ fn validate_no_wire_controls(field: &'static str, value: &str) -> Result<(), Wir
     }
 }
 
-fn escape_tag_value(value: &str, output: &mut String) {
+/// Append a value using IRCv3 message-tag escaping.
+pub(crate) fn escape_tag_value(value: &str, output: &mut String) {
     for character in value.chars() {
         match character {
             ';' => output.push_str(r"\:"),
@@ -602,9 +602,6 @@ pub enum WireEncodeError {
     /// The gateway generated an unusable correlation label.
     #[error("invalid IRC correlation label: {0}")]
     InvalidLabel(String),
-    /// A labeled line could not be reassembled as text.
-    #[error("labeled IRC line could not be encoded as UTF-8")]
-    LabelEncoding,
     /// Encoded body exceeds the negotiated limit.
     #[error("IRC line body requires {actual} bytes but the server permits {limit}")]
     LineTooLong {

@@ -27,10 +27,19 @@
 //! they describe what a client can *handle*, not who it *is*. Separating
 //! callers on a shared endpoint requires a credential.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use rmcp::{ErrorData as McpError, RoleServer, service::RequestContext};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    config::{CallerProfile, SaslConfig},
+    error::GatewayError,
+};
 
 /// Identity that owns a set of handles.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -73,7 +82,7 @@ impl std::fmt::Display for OwnerId {
 /// inherit the right one's handles. So the digest is only ever the *name* of a
 /// caller that has already been recognized by its bytes.
 #[derive(Clone, Default)]
-pub struct AcceptedTokens(Vec<(String, OwnerId)>);
+pub struct AcceptedTokens(Vec<(SecretString, OwnerId)>);
 
 impl std::fmt::Debug for AcceptedTokens {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -93,7 +102,12 @@ impl AcceptedTokens {
         Self(
             tokens
                 .iter()
-                .map(|token| (token.clone(), OwnerId::from_bearer(token)))
+                .map(|token| {
+                    (
+                        SecretString::from(token.clone()),
+                        OwnerId::from_bearer(token),
+                    )
+                })
                 .collect(),
         )
     }
@@ -112,7 +126,7 @@ impl AcceptedTokens {
     pub fn authorize(&self, presented: &str) -> Option<OwnerId> {
         let mut matched = None;
         for (token, owner) in &self.0 {
-            if constant_time_eq(presented.as_bytes(), token.as_bytes()) {
+            if constant_time_eq(presented.as_bytes(), token.expose_secret().as_bytes()) {
                 matched = Some(owner.clone());
             }
         }
@@ -132,7 +146,7 @@ impl AcceptedTokens {
         Self(
             entries
                 .iter()
-                .map(|(token, owner)| ((*token).to_owned(), owner.clone()))
+                .map(|(token, owner)| (SecretString::from(*token), owner.clone()))
                 .collect(),
         )
     }
@@ -177,6 +191,42 @@ impl CallerPolicy {
         Self::Http {
             accepted: AcceptedTokens::new(tokens),
         }
+    }
+
+    /// Resolve bearer credentials once, binding each accepted owner to one SASL profile.
+    pub fn profiled_http(
+        profiles: &[CallerProfile],
+    ) -> Result<(Self, BTreeMap<OwnerId, SaslConfig>), GatewayError> {
+        let mut accepted = AcceptedTokens::default();
+        let mut accounts = BTreeMap::new();
+        for profile in profiles {
+            let token = profile.bearer_token.resolve()?;
+            if !token
+                .expose_secret()
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic())
+            {
+                return Err(GatewayError::Configuration(
+                    "profile bearer tokens must contain only visible ASCII characters".into(),
+                ));
+            }
+            let owner = OwnerId::from_bearer(token.expose_secret());
+            if accounts
+                .insert(owner.clone(), profile.sasl.clone())
+                .is_some()
+            {
+                return Err(GatewayError::Configuration(
+                    "profile bearer credentials must name distinct owners".into(),
+                ));
+            }
+            accepted.0.push((token, owner));
+        }
+        if accepted.is_empty() {
+            return Err(GatewayError::Configuration(
+                "at least one HTTP bearer profile is required".into(),
+            ));
+        }
+        Ok((Self::Http { accepted }, accounts))
     }
 
     /// Identify the caller behind one request.

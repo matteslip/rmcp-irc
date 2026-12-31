@@ -60,6 +60,7 @@ pub(super) fn sasl_password() -> String {
 pub(super) fn sasl_config() -> crate::config::SaslConfig {
     crate::config::SaslConfig {
         username: SASL_USERNAME.to_owned(),
+        bootstrap: false,
         password: crate::config::CredentialRef {
             env: SASL_PASSWORD_ENV.to_owned(),
         },
@@ -157,7 +158,7 @@ async fn serve_client(
             "CAP" if message.params.first().is_some_and(|value| value == "LS") => {
                 write_line(
                     &mut writer,
-                    ":fake CAP * LS :batch cap-notify draft/chathistory draft/message-redaction draft/read-marker echo-message labeled-response message-tags sasl=PLAIN server-time standard-replies",
+                    ":fake CAP * LS :batch cap-notify draft/chathistory draft/message-redaction draft/read-marker echo-message labeled-response message-tags sasl=PLAIN server-time soju.im/search standard-replies",
                 )
                 .await;
             }
@@ -611,6 +612,19 @@ async fn serve_client(
                     .await;
                 } else {
                     write_line(&mut writer, &format!("{tag}:fake ACK")).await;
+                }
+            }
+            "SEARCH" => {
+                let tag = label_prefix(&message);
+                for line in [
+                    format!("{tag}:fake BATCH +search soju.im/search"),
+                    "@batch=search;msgid=m;+reply=p;account=a;time=2026-08-17T00:00:00Z :old!u@h BATCH +child draft/multiline #agents".into(),
+                    "@batch=child :old!u@h PRIVMSG #agents :first".into(),
+                    "@batch=child :old!u@h PRIVMSG #agents :second".into(),
+                    "@batch=search :old!u@h BATCH -child".into(),
+                    ":fake BATCH -search".into(),
+                ] {
+                    write_line(&mut writer, &line).await;
                 }
             }
             "CHATHISTORY" => {

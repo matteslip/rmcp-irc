@@ -34,9 +34,9 @@ equivalent advertised spelling), `cap-notify`, `labeled-response`,
 `message-tags`, `server-time`, `echo-message`, `account-tag`,
 `standard-replies`, `multi-prefix`, `userhost-in-names`, `extended-join`,
 `away-notify`, `account-notify`, `chghost`, `setname`, `invite-notify`,
-`draft/message-redaction`, and `draft/read-marker`, including supported stable
-spellings when advertised. SASL PLAIN is added only when configured and
-advertised.
+`draft/message-redaction`, `draft/read-marker`, `draft/multiline`, and
+`soju.im/search`, including supported stable spellings when advertised.
+SASL PLAIN and pre-connect `draft/account-registration` are opt-in.
 
 Negotiating `draft/message-redaction` only makes the typed `irc.message.redact`
 path available; Ergo still enforces its own history policy, so a redaction
@@ -46,12 +46,11 @@ negotiated, every redaction is refused upstream when that setting is off.
 
 Reactions and typing are client-only message tags, not separately negotiated
 capabilities. Their typed tools require negotiated `message-tags` and honor the
-server's `CLIENTTAGDENY` policy. `draft/multiline`, metadata, and event-playback
-are deliberately not requested; their exact advertisements stay visible as
-`observed_unnegotiated`, and callers can still inspect unknown wire data or use
-`irc.execute` where no negotiated client behavior is required. The multiline
-draft is intentionally excluded because its published specification remains
-work in progress and recommends against production use.
+server's `CLIENTTAGDENY` policy. Metadata and event-playback remain
+`observed_unnegotiated`. A `draft/multiline` batch carries the author and
+message tags on its opening frame. Text lines normally join with LF; the
+`draft/multiline-concat` flag suppresses the intervening LF. Nested batches
+are assembled independently inside history, search and labeled responses.
 
 MONITOR is discovered through ISUPPORT and supported through typed read-only
 queries. CTCP ACTION/CLIENTINFO/PING/TIME/VERSION and ordinary/reverse DCC
@@ -233,6 +232,7 @@ Initial numeric terminators are:
 | INFO | 374 |
 | ban / exception / invite mode lists | 368, 349, or 347 as appropriate |
 | CHATHISTORY / event playback | complete advertised history batch |
+| SEARCH | complete `soju.im/search` batch |
 
 Registry entries also cover registration, single-reply ISON, USERHOST, VERSION,
 and TIME queries, JOIN/PART echoes, messages, QUIT, and server/operator commands
@@ -290,6 +290,7 @@ result.
 | `labeled-response` | Use command-specific collectors and serialize reply-bearing operations conservatively; write-only operations remain concurrent. |
 | `echo-message` | Keep the outbound wire event and return `sent_unconfirmed`; do not manufacture a server echo, message ID, or delivery claim. |
 | multiline | Split only when the caller's policy permits; otherwise reject overlong messages. |
+| `soju.im/search`, `batch` or `labeled-response` | Refuse `irc.search` instead of silently searching a partial local journal. |
 | `server-time` | Use receipt time only with explicit local provenance; leave `server_time` absent. |
 | message IDs | Use a gateway event ID only; never present it as a server message ID. |
 | CHATHISTORY | Use Ergo `HISTORY` only as a reported `degraded` fallback; otherwise return `unavailable`. |
@@ -304,8 +305,9 @@ result.
 
 The gateway validates syntax, framing, negotiated features, and bounded
 resource use. It does not reinterpret IRC privileges or decide which command,
-channel, nickname, or peer is permitted. Syntactically valid structured
-commands are sent to Ergo, whose response is authoritative.
+channel, nickname, or peer is permitted. The typed search and strict channel
+send paths require observed membership. Credential exchange is confined to
+registration; server policy remains authoritative.
 
 This boundary permits rejecting unsafe/unrepresentable NUL, CR, LF, malformed
 tags, reserved correlation fields, invalid names, or overlong messages without

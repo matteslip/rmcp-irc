@@ -277,6 +277,77 @@ async fn a_call_the_input_schema_refuses_still_answers_inside_the_envelope() {
     );
 }
 
+#[tokio::test]
+async fn execute_rejects_credential_commands_before_writing() {
+    let server = FakeErgo::spawn().await;
+    let gateway = Arc::new(Gateway::new(server.config()));
+    let router = router_for(gateway.clone(), CallerPolicy::Local);
+    let connect = call(&router, "irc.connect", json!({"nickname": "Reader"})).await;
+    let agent = &connect["structuredContent"]["result"]["agent_id"];
+    for command in [
+        "PASS",
+        "authenticate",
+        "VERIFY",
+        "ACCOUNT",
+        "oPeR",
+        "TOKEN",
+        "REGISTER",
+    ] {
+        let response = call(
+            &router,
+            "irc.execute",
+            json!({
+                "agent_id": agent, "command": command, "params": ["account"],
+                "response_mode": "fire_and_forget"
+            }),
+        )
+        .await;
+        let body = &response["structuredContent"];
+        assert_eq!(body["error"]["kind"], "validation_error", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("credential exchange")
+        );
+    }
+    gateway.shutdown_all(None).await;
+}
+
+#[tokio::test]
+async fn bounded_playback_counts_messages_and_refuses_incomplete_results() {
+    let server = FakeErgo::spawn().await;
+    for (parts, batches) in [(2, 2), (1, 2), (2, 1)] {
+        let mut config = server.config();
+        config.limits.max_message_parts = parts;
+        config.limits.active_batches = batches;
+        config.limits.max_event_page_size = 1;
+        let gateway = Arc::new(Gateway::new(config));
+        let router = router_for(gateway.clone(), CallerPolicy::Local);
+        let connect = call(&router, "irc.connect", json!({"nickname": "Reader"})).await;
+        let agent = &connect["structuredContent"]["result"]["agent_id"];
+        let join = call(
+            &router,
+            "irc.join",
+            json!({"agent_id": agent, "channel": "#agents"}),
+        )
+        .await;
+        assert_eq!(join["structuredContent"]["ok"], true);
+        let search = call(&router, "irc.search", json!({"agent_id": agent, "channel": "#agents", "text": "first", "limit": 1, "timeout_ms": TIMEOUT_MS})).await;
+        let body = &search["structuredContent"];
+        if parts == 2 && batches == 2 {
+            assert_eq!(body["result"]["messages"][0]["text"], "first\nsecond");
+        } else {
+            assert_eq!(body["error"]["kind"], "resource_limit", "{body}");
+        }
+        let history = call(&router, "irc.history", json!({"agent_id": agent, "target": "#agents", "selector": {"kind": "latest"}, "limit": 1, "result_detail": "messages"})).await;
+        let output = &history["structuredContent"]["result"];
+        assert_eq!(output["messages"][0]["msgid"], "history-1");
+        assert_eq!(output["events"], json!([]));
+        gateway.shutdown_all(None).await;
+    }
+}
+
 /// Drive every tool for real and validate what comes back.
 ///
 /// Going through the router rather than calling the handler is the point: the
@@ -410,6 +481,10 @@ async fn every_tool_result_conforms_to_the_schema_that_tool_declared() {
         (
             "irc.join",
             json!({"agent_id": agent, "channel": "#agents", "timeout_ms": TIMEOUT_MS}),
+        ),
+        (
+            "irc.search",
+            json!({"agent_id": agent, "channel": "#agents", "text": "first", "limit": 1, "timeout_ms": TIMEOUT_MS}),
         ),
         (
             "irc.part",
@@ -589,6 +664,13 @@ async fn every_tool_result_conforms_to_the_schema_that_tool_declared() {
         conforms(&schemas[name], name, "constructed success", &structured);
         succeeded.insert(name.to_owned(), structured);
     }
+
+    let hits = &succeeded["irc.search"]["result"]["messages"];
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["text"], "first\nsecond");
+    assert_eq!(hits[0]["msgid"], "m");
+    assert_eq!(hits[0]["reply_to"], "p");
+    assert_eq!(hits[0]["account"], "a");
 
     let mut expected: Vec<&str> = TOOL_NAMES.to_vec();
     expected.sort_unstable();

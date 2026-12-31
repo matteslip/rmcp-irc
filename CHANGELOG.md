@@ -7,8 +7,22 @@ breaking changes to the CLI, configuration, or MCP surface.
 
 ## [Unreleased]
 
+### Added
+
+- Channel-scoped `irc.search` for servers with `soju.im/search` and a
+  message-only history format with server IDs, accounts and reply links.
+- `draft/multiline` for messages, echoes and nested playback. Optional
+  `require_echo` on `irc.send` requires a matching labeled echo with a message ID.
+- HTTP profiles that bind bearer identities to separate SASL accounts and
+  opt-in pre-connect account registration.
+
 ### Changed
 
+- Autojoin waits for server-confirmed membership. Reconnect playback is paged
+  and reports gaps. Deferred commands cannot carry over to a new connection.
+- Credential exchange uses the configured registration path, not `irc.execute`.
+- Split sends stop at the first failure. Unconfirmed writes no longer count
+  as delivered lines, and partial sends are not automatically retriable.
 - Responder launch examples accept repositories at any filesystem location
   and document the persistent profile directory selected by `--state-dir`.
 - Updated the MCP SDK to 3.17.1. Streamable HTTP now returns JSON-RPC

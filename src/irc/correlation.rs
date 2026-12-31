@@ -11,11 +11,11 @@ use uuid::Uuid;
 
 use crate::{
     agent::{AgentId, journal::EventCursor},
-    irc::wire::{MAX_LABEL_BYTES, WireMessage},
+    irc::wire::{MAX_LABEL_BYTES, OutboundMessage, ParseStatus, WireMessage},
 };
 
 use super::{
-    batch::{ActiveBatch, BatchTracker},
+    batch::{ActiveBatch, BatchError, BatchTracker},
     capabilities::FeatureId,
     commands::ResponseStrategy,
     isupport::CaseMapping,
@@ -171,6 +171,15 @@ pub struct CommandResult {
     pub first_event_cursor: Option<EventCursor>,
 }
 
+/// One logical message awaiting its own echo, possibly in a batch.
+#[derive(Clone, Debug)]
+pub struct ExpectedEcho {
+    /// Original command, destination, client tags and complete message text.
+    pub message: OutboundMessage,
+    /// Also require a label, a server message ID and every client tag.
+    pub strict: bool,
+}
+
 /// Actor-owned collector metadata for one in-flight command.
 #[derive(Clone, Debug)]
 pub struct PendingCommand {
@@ -184,6 +193,8 @@ pub struct PendingCommand {
     pub label: Option<String>,
     /// Selected collector strategy.
     pub response: ResponseStrategy,
+    /// Logical message to check before accepting an echo as confirmation.
+    pub echo: Option<ExpectedEcho>,
     /// Whether the socket writer accepted the line.
     pub written: bool,
     /// Milliseconds after which the collector gives up.
@@ -316,6 +327,8 @@ pub(crate) struct MessageAttribution {
     command: Option<String>,
     label: Option<String>,
     batch_lineage: Vec<ActiveBatch>,
+    /// A rejected frame still belongs to the enclosing command or recovery page.
+    pub(crate) invalid_batch: bool,
     closing_batch_kind: Option<String>,
     closing_batch_is_root: bool,
 }
@@ -456,6 +469,11 @@ impl Correlator {
         None
     }
 
+    /// A flush error may follow a partial write and must not invite a retry.
+    pub(crate) fn write_interrupted(&mut self, command_id: &CommandId) -> Option<Completion> {
+        self.finish(command_id, CommandOutcome::Indeterminate, false)
+    }
+
     /// Stop waiting without reversing an already-written command.
     pub fn cancel(&mut self, command_id: &CommandId) -> Option<Completion> {
         let written = self.pending.get(command_id)?.written;
@@ -504,20 +522,32 @@ impl Correlator {
         let closing_batch_is_root = closing_batch
             .as_ref()
             .is_some_and(|lineage| lineage.len() == 1);
-        let closing_batch_kind = self.track_batch(message);
+        let tracked = self.track_batch(message);
         let command_id = self.route(message);
         let entry = command_id
             .as_ref()
             .and_then(|command_id| self.pending.get(command_id));
         let command = entry.map(|entry| entry.command.clone());
         let label = entry.and_then(|entry| entry.label.clone());
-        let batch_lineage = closing_batch.unwrap_or_else(|| self.batch_lineage(message));
+        let batch_lineage = closing_batch.unwrap_or_else(|| {
+            if tracked.is_err()
+                && let Some(parent) = message.tag_value("batch")
+            {
+                return self.batches.lineage(parent);
+            }
+            self.batch_lineage(message)
+        });
+        let invalid_batch = tracked.is_err()
+            || (batch_lineage.is_empty()
+                && (message.command.eq_ignore_ascii_case("BATCH")
+                    || message.tag_value("batch").is_some()));
         MessageAttribution {
             command_id,
             command,
             label,
             batch_lineage,
-            closing_batch_kind,
+            invalid_batch,
+            closing_batch_kind: tracked.ok().flatten(),
             closing_batch_is_root,
         }
     }
@@ -549,6 +579,11 @@ impl Correlator {
         };
         if entry.replies.len() < self.limits.max_replies_per_command {
             entry.replies.push(message.clone());
+        } else if entry.echo.is_some() {
+            return self
+                .finish(&command_id, CommandOutcome::Indeterminate, false)
+                .into_iter()
+                .collect();
         }
 
         let strategy = entry.response;
@@ -583,7 +618,7 @@ impl Correlator {
                 _ => {}
             }
 
-            if attribution.closing_batch_is_root {
+            if attribution.closing_batch_is_root && attribution.closing_batch_kind.is_some() {
                 if let Some(outcome) = self.deferred_batch_outcomes.remove(&command_id) {
                     Some(outcome)
                 } else if !matches!(strategy, ResponseStrategy::Batch { .. })
@@ -600,6 +635,8 @@ impl Correlator {
             } else {
                 None
             }
+        } else if entry.echo.is_some() && message.command.eq_ignore_ascii_case("ACK") {
+            Some(CommandOutcome::Indeterminate)
         } else {
             candidate
         };
@@ -613,12 +650,16 @@ impl Correlator {
     }
 
     /// Maintain the active batch table and bind batches to their commands.
-    fn track_batch(&mut self, message: &WireMessage) -> Option<String> {
+    fn track_batch(&mut self, message: &WireMessage) -> Result<Option<String>, BatchError> {
         if !message.command.eq_ignore_ascii_case("BATCH") {
-            return None;
+            return Ok(None);
         }
-        let reference = message.params.first()?;
-        let id = reference.get(1..)?;
+        let Some(reference) = message.params.first() else {
+            return Ok(None);
+        };
+        let Some(id) = reference.get(1..) else {
+            return Ok(None);
+        };
         if reference.starts_with('+') {
             let kind = message
                 .params
@@ -645,20 +686,23 @@ impl Correlator {
                             ResponseStrategy::Batch { expected_type }
                                 if entry.label.is_none()
                                     && FeatureId::of(expected_type) == FeatureId::of(&kind)
+                                    && (expected_type != "draft/multiline"
+                                        || (parent.is_none() && message.tag_value("label").is_none()
+                                            && entry.echo.as_ref().is_some_and(|expected| {
+                                                self.matches_destination(expected, message, message.params.get(2))
+                                            })))
                         )
                         .then(|| command_id.clone())
                     })
                 });
-            if self.batches.start(id, kind, parent).is_ok()
-                && let Some(command_id) = owner
-            {
+            self.batches.start(id, kind, parent)?;
+            if let Some(command_id) = owner {
                 self.by_batch.insert(id.to_owned(), command_id);
             }
         } else if reference.starts_with('-') {
-            let kind = self.batches.get(id).map(|batch| batch.kind.clone());
-            return self.batches.end(id).ok().and(kind);
+            return self.batches.end(id).map(|batch| Some(batch.kind));
         }
-        None
+        Ok(None)
     }
 
     /// Decide which pending command, if any, owns this message.
@@ -712,11 +756,24 @@ impl Correlator {
                 commands
                     .iter()
                     .any(|candidate| candidate.eq_ignore_ascii_case(&message.command))
-                    && self.is_own_echo(message)
+                    && entry.echo.as_ref().map_or_else(
+                        || self.is_own_echo(message),
+                        |expected| {
+                            message.tag_value("label").is_none()
+                                && message.tag_value("batch").is_none()
+                                && self.matches_payload(expected, message)
+                        },
+                    )
                     || message.numeric().is_some_and(is_error_numeric)
             }
             ResponseStrategy::ConnectionLifecycle => {
                 message.numeric().is_some() || message.command.eq_ignore_ascii_case("ERROR")
+            }
+            ResponseStrategy::Batch {
+                expected_type: "draft/multiline",
+            } => {
+                standard_reply_names_command(message, "BATCH")
+                    || message.numeric().is_some_and(is_error_numeric)
             }
             ResponseStrategy::Batch { .. } => message.tag_value("batch").is_some(),
             ResponseStrategy::Ack | ResponseStrategy::Unconfirmed => false,
@@ -732,6 +789,89 @@ impl Correlator {
         })
     }
 
+    fn matches_destination(
+        &self,
+        expected: &ExpectedEcho,
+        line: &WireMessage,
+        target: Option<&String>,
+    ) -> bool {
+        line.prefix.is_some()
+            && self.nickname.is_some()
+            && self.is_own_echo(line)
+            && expected
+                .message
+                .params
+                .first()
+                .zip(target)
+                .is_some_and(|(sent, received)| self.case_mapping.same(sent, received))
+    }
+
+    fn matches_payload(&self, expected: &ExpectedEcho, echo: &WireMessage) -> bool {
+        self.matches_destination(expected, echo, echo.params.first())
+            && echo.command.eq_ignore_ascii_case(&expected.message.command)
+            && echo.final_field(1) == expected.message.trailing
+    }
+
+    fn matches_echo(&self, entry: &PendingCommand, expected: &ExpectedEcho) -> bool {
+        let label = entry.label.as_deref();
+        let multiline = matches!(entry.response, ResponseStrategy::Batch { .. });
+        if !entry.written
+            || (expected.strict && label.is_none())
+            || !entry.replies.first().is_some_and(|root| {
+                root.tag_value("label") == label && root.tag_value("batch").is_none()
+            })
+        {
+            return false;
+        }
+        for line in &entry.replies {
+            if line.parse_status != ParseStatus::Complete
+                || line
+                    .tag_value("label")
+                    .is_some_and(|value| Some(value) != label)
+            {
+                return false;
+            }
+            if line.command.eq_ignore_ascii_case("BATCH")
+                && line.params.first().is_some_and(|id| id.starts_with('+'))
+            {
+                match line
+                    .params
+                    .get(1)
+                    .or(line.trailing.as_ref())
+                    .map(String::as_str)
+                {
+                    Some("labeled-response") => {}
+                    Some("draft/multiline" | "multiline")
+                        if multiline && line.final_field(2).is_some() => {}
+                    _ => return false,
+                }
+            }
+        }
+        let messages = super::playback::logical_messages(&entry.replies);
+        let [echo] = messages.as_slice() else {
+            return false;
+        };
+        if !self.matches_payload(expected, echo) {
+            return false;
+        }
+        if !expected.strict {
+            return true;
+        }
+        echo.tags.iter().filter(|tag| tag.key == "msgid").count() == 1
+            && echo
+                .tag_value("msgid")
+                .is_some_and(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+            && expected
+                .message
+                .tags
+                .iter()
+                .filter(|tag| tag.key.starts_with('+'))
+                .all(|sent| {
+                    let mut tags = echo.tags.iter().filter(|tag| tag.key == sent.key);
+                    tags.next().is_some_and(|tag| tag.value == sent.value) && tags.next().is_none()
+                })
+    }
+
     fn finish(
         &mut self,
         command_id: &CommandId,
@@ -739,6 +879,18 @@ impl Correlator {
         acknowledged: bool,
     ) -> Option<Completion> {
         let entry = self.pending.remove(command_id)?;
+        let (outcome, acknowledged) = if matches!(
+            outcome,
+            CommandOutcome::Completed | CommandOutcome::SentUnconfirmed
+        ) && entry
+            .echo
+            .as_ref()
+            .is_some_and(|expected| !self.matches_echo(&entry, expected))
+        {
+            (CommandOutcome::Indeterminate, false)
+        } else {
+            (outcome, acknowledged)
+        };
         if let Some(label) = &entry.label {
             self.by_label.remove(label);
         }
@@ -906,6 +1058,7 @@ mod tests {
             command: command.to_owned(),
             label: label.map(str::to_owned),
             response: strategy,
+            echo: None,
             written: false,
             deadline_ms: 10_000,
             warnings: Vec::new(),
@@ -1513,6 +1666,185 @@ mod tests {
             parse("@label=cmd_zzz :server 318 me bob :End"),
         ];
         assert_eq!(unknown_labels(&messages, &issued), ["cmd_zzz"]);
+    }
+
+    fn sending(text: &str, multiline: bool) -> Correlator {
+        let message = OutboundMessage::new("PRIVMSG", vec!["#chat".into()]).with_trailing(text);
+        collecting_send(message, multiline, true, Some("cmd_s"))
+    }
+
+    fn collecting_send(
+        message: OutboundMessage,
+        multiline: bool,
+        strict: bool,
+        label: Option<&str>,
+    ) -> Correlator {
+        let mut correlator = correlator();
+        let response = if multiline {
+            ResponseStrategy::Batch {
+                expected_type: "draft/multiline",
+            }
+        } else {
+            strategy(&message.command)
+        };
+        let mut entry = pending(&message.command, response, label);
+        entry.echo = Some(ExpectedEcho { message, strict });
+        let id = entry.command_id.clone();
+        correlator.register(entry).unwrap();
+        assert!(correlator.record_write(&id, true).is_none());
+        correlator
+    }
+
+    #[test]
+    fn an_unlabeled_send_waits_past_stale_echoes_from_other_targets() {
+        let message = OutboundMessage::new("PRIVMSG", vec!["#chat".into()]).with_trailing("ok");
+        let mut collector = collecting_send(message, false, false, None);
+        for stale in [
+            ":Kuebiko PRIVMSG #other :ok",
+            ":Kuebiko PRIVMSG #chat :old",
+            "@label=past :Kuebiko PRIVMSG #chat :ok",
+            "@batch=history :Kuebiko PRIVMSG #chat :ok",
+        ] {
+            assert!(collector.ingest(&parse(stale)).is_empty());
+        }
+        let result = collector.ingest(&parse(":Kuebiko PRIVMSG #chat :ok"));
+        assert_eq!(result[0].outcome, CommandOutcome::Completed);
+        assert_eq!(result[0].replies.len(), 1);
+    }
+
+    #[test]
+    fn ordinary_multiline_needs_a_complete_echo_even_without_strict_mode() {
+        let message = OutboundMessage::new("PRIVMSG", vec!["#chat".into()]).with_trailing("a\nb");
+        for lines in 0..=2 {
+            let mut collector = collecting_send(message.clone(), true, false, None);
+            collector.ingest(&parse(":Kuebiko BATCH +old draft/multiline #other"));
+            assert!(collector.ingest(&parse(":Kuebiko BATCH -old")).is_empty());
+            collector.ingest(&parse(":Kuebiko BATCH +s draft/multiline #chat"));
+            for text in ["a", "b"].into_iter().take(lines) {
+                collector.ingest(&parse(&format!("@batch=s :Kuebiko PRIVMSG #chat :{text}")));
+            }
+            let result = collector.ingest(&parse(":Kuebiko BATCH -s"));
+            let expected = if lines == 2 {
+                CommandOutcome::Completed
+            } else {
+                CommandOutcome::Indeterminate
+            };
+            assert_eq!(result[0].outcome, expected);
+        }
+    }
+
+    #[test]
+    fn strict_sends_require_their_client_tags_on_the_echo() {
+        let message = OutboundMessage::new("TAGMSG", vec!["#chat".into()])
+            .with_tag("+reply", Some("parent".into()))
+            .with_tag("+draft/react", Some("yes".into()));
+        for (tags, valid) in [
+            ("+reply=parent;+draft/react=yes", true),
+            ("+reply=other;+draft/react=yes", false),
+            ("+reply=parent", false),
+            ("+draft/react=yes", false),
+            ("+reply=parent;+draft/react=no", false),
+        ] {
+            let mut collector = collecting_send(message.clone(), false, true, Some("cmd_s"));
+            let result = collector.ingest(&parse(&format!(
+                "@label=cmd_s;msgid=m;{tags} :Kuebiko TAGMSG #chat"
+            )));
+            assert_eq!(result[0].acknowledged, valid, "{tags}");
+        }
+    }
+
+    #[test]
+    fn strict_send_requires_the_exact_labeled_self_echo() {
+        let mut collector = sending("yes", false);
+        assert!(
+            collector
+                .ingest(&parse("@msgid=m :Kuebiko PRIVMSG #chat :yes"))
+                .is_empty()
+        );
+        assert!(
+            collector
+                .ingest(&parse("@label=other;msgid=m :Kuebiko PRIVMSG #chat :yes"))
+                .is_empty()
+        );
+        let result = collector.ingest(&parse(
+            "@label=cmd_s;msgid=m :kuebiko!u@h PRIVMSG #CHAT yes",
+        ));
+        assert_eq!(result[0].outcome, CommandOutcome::Completed);
+        assert_eq!(result[0].replies.len(), 1);
+        assert!(result[0].acknowledged);
+
+        for reply in [
+            "@label=cmd_s :server ACK",
+            "@label=cmd_s :Kuebiko PRIVMSG #chat :yes",
+            "@label=cmd_s;msgid= :Kuebiko PRIVMSG #chat :yes",
+            "@label=cmd_s;msgid=m PRIVMSG #chat :yes",
+            "@label=cmd_s;batch=unknown;msgid=m :Kuebiko PRIVMSG #chat :yes",
+            "@label=cmd_s;msgid=m :other PRIVMSG #chat :yes",
+            "@label=cmd_s;msgid=m :Kuebiko PRIVMSG #other :yes",
+            "@label=cmd_s;msgid=m :Kuebiko PRIVMSG #chat :no",
+        ] {
+            let result = sending("yes", false).ingest(&parse(reply));
+            assert_eq!(result[0].outcome, CommandOutcome::Indeterminate, "{reply}");
+            assert!(!result[0].acknowledged);
+            assert!(!result[0].retriable());
+        }
+    }
+
+    #[test]
+    fn labeled_multiline_echo_is_one_message_but_retains_all_frames() {
+        for wrapped in [true, false] {
+            let mut collector = sending("a🦀\n\nb", true);
+            let mut replies = Vec::new();
+            if wrapped {
+                replies.push("@label=cmd_s :server BATCH +r labeled-response");
+                replies.push("@batch=r;msgid=m :Kuebiko!u@h BATCH +s draft/multiline #chat");
+            } else {
+                replies.push("@label=cmd_s;msgid=m :Kuebiko!u@h BATCH +s draft/multiline #chat");
+            }
+            replies.extend([
+                "@batch=s :Kuebiko!u@h PRIVMSG #chat :a",
+                "@batch=s;draft/multiline-concat :Kuebiko!u@h PRIVMSG #chat :🦀",
+                "@batch=s :Kuebiko!u@h PRIVMSG #chat :",
+                "@batch=s :Kuebiko!u@h PRIVMSG #chat :b",
+            ]);
+            if wrapped {
+                replies.push("@batch=r :Kuebiko!u@h BATCH -s");
+                replies.push(":server BATCH -r");
+            } else {
+                replies.push(":Kuebiko!u@h BATCH -s");
+            }
+            let (close, body) = replies.split_last().unwrap();
+            for line in body {
+                assert!(collector.ingest(&parse(line)).is_empty());
+            }
+            let result = collector.ingest(&parse(close));
+            assert_eq!(result[0].outcome, CommandOutcome::Completed);
+            assert_eq!(result[0].replies.len(), replies.len());
+            for (wire, line) in result[0].replies.iter().zip(replies) {
+                assert_eq!(wire.raw.as_deref(), Some(line));
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_or_invalid_multiline_echo_does_not_confirm_a_write() {
+        let mut collector = sending("a\nb", true);
+        let open = parse("@label=cmd_s;msgid=m :Kuebiko BATCH +s draft/multiline #chat");
+        collector.ingest(&open);
+        collector.ingest(&parse("@batch=s :Kuebiko PRIVMSG #chat :a"));
+        let result = collector.ingest(&parse(":Kuebiko BATCH -s"));
+        assert_eq!(result[0].outcome, CommandOutcome::Indeterminate);
+        assert!(!result[0].retriable());
+        let mut collector = sending("a", true);
+        collector.ingest(&open);
+        collector.ingest(&parse("@batch=s :Kuebiko PRIVMSG #chat :a"));
+        let timeout = collector.tick(10_000);
+        assert_eq!(timeout[0].outcome, CommandOutcome::TimedOut);
+        assert!(!timeout[0].acknowledged);
+        assert!(!timeout[0].retriable());
+        let result =
+            sending("a", true).ingest(&parse("@label=cmd_s :s FAIL BATCH MULTILINE_INVALID :bad"));
+        assert_eq!(result[0].outcome, CommandOutcome::Rejected);
     }
 
     #[test]

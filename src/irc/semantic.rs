@@ -383,6 +383,12 @@ pub struct SemanticProjection {
     pub class: SemanticClass,
     /// Class-specific structured data.
     pub event: SemanticEvent,
+    /// Server-assigned ID, on the opening frame for a multiline message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msgid: Option<String>,
+    /// Referenced message, as supplied by the author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 impl From<SemanticEvent> for SemanticProjection {
@@ -390,6 +396,8 @@ impl From<SemanticEvent> for SemanticProjection {
         Self {
             class: event.class(),
             event,
+            msgid: None,
+            reply_to: None,
         }
     }
 }
@@ -436,24 +444,24 @@ pub fn project(message: &WireMessage, isupport: &IsupportRegistry) -> SemanticPr
         },
         "JOIN" => SemanticEvent::Membership {
             source,
-            channel: as_channel(target),
+            channel: as_channel(target.or(text)),
             subject: None,
             change: MembershipChange::Joined,
             reason: None,
         },
         "PART" => SemanticEvent::Membership {
             source,
-            channel: as_channel(target),
+            channel: as_channel(target.clone().or(text)),
             subject: None,
             change: MembershipChange::Parted,
-            reason: text,
+            reason: target.and_then(|_| message.final_field(1)),
         },
         "KICK" => SemanticEvent::Membership {
             source,
             channel: as_channel(target),
-            subject: message.params.get(1).cloned(),
+            subject: message.params.get(1).cloned().or(text),
             change: MembershipChange::Kicked,
-            reason: text,
+            reason: message.params.get(1).and_then(|_| message.final_field(2)),
         },
         "INVITE" => SemanticEvent::Membership {
             source,
@@ -521,7 +529,13 @@ pub fn project(message: &WireMessage, isupport: &IsupportRegistry) -> SemanticPr
         "ERROR" => SemanticEvent::ConnectionLifecycle { command, text },
         _ => project_numeric(message, command, text),
     };
-    event.into()
+    let mut projection = SemanticProjection::from(event);
+    projection.msgid = message.tag_value("msgid").map(str::to_owned);
+    projection.reply_to = message
+        .tag_value("+reply")
+        .or_else(|| message.tag_value("+draft/reply"))
+        .map(str::to_owned);
+    projection
 }
 
 fn project_tagmsg(message: &WireMessage, source: Source, target: Option<String>) -> SemanticEvent {

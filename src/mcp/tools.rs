@@ -53,6 +53,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "irc.part",
     "irc.send",
     "irc.history",
+    "irc.search",
     "irc.query",
     "irc.whois",
     "irc.names",
@@ -321,12 +322,12 @@ pub enum SendKind {
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MultilinePolicy {
-    /// Fail unless multiline is negotiated.
+    /// Require one negotiated multiline batch, even for short text.
     Require,
     /// Prefer multiline, otherwise split safely.
     #[default]
     Prefer,
-    /// Split on UTF-8 boundaries when multiline is unavailable.
+    /// Split into separate IRC messages without using multiline.
     Split,
     /// Reject any overlong operation.
     RejectIfTooLong,
@@ -354,6 +355,10 @@ pub struct SendInput {
     /// `reject_if_too_long`.
     #[serde(default)]
     pub multiline: MultilinePolicy,
+    /// Require a matching labeled self-echo with a server msgid. Never split
+    /// into independent messages or retry an uncertain send.
+    #[serde(default)]
+    pub require_echo: bool,
     /// Milliseconds to wait for completion. Must be between 1 and the
     /// configured maximum, 30000 by default; anything else is rejected.
     #[serde(default = "default_timeout_ms")]
@@ -370,8 +375,10 @@ pub struct SendInput {
 pub struct SendOutput {
     /// One result for each written line or one multiline operation.
     pub results: Vec<CommandResult>,
-    /// Number of physical IRC messages written.
+    /// Number of payload lines, excluding batch markers.
     pub line_count: usize,
+    /// Server-assigned identifier of a single echoed logical message.
+    pub msgid: Option<String>,
 }
 
 /// An exact server-history anchor.
@@ -414,6 +421,19 @@ pub enum HistorySelector {
     },
 }
 
+/// Level of playback detail. Message-only output is opt-in.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryDetail {
+    /// Typed journal events without redundant command replies.
+    #[default]
+    Compact,
+    /// Typed events plus the original replies.
+    Full,
+    /// One short record per message, without wire frames or event metadata.
+    Messages,
+}
+
 /// Server-backed chat history request.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -436,12 +456,10 @@ pub struct HistoryInput {
     /// configured maximum, 30000 by default; anything else is rejected.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
-    /// Result detail: `compact` (default) returns history records in `events`
-    /// without repeating successful command replies and projections;
-    /// `full` retains the legacy duplicates. Failed commands always retain
-    /// their diagnostic replies.
+    /// `compact` (default) returns events, `full` includes wire replies, and
+    /// `messages` returns just the chat messages with IDs for replies and lookup.
     #[serde(default)]
-    pub result_detail: ToolResultDetail,
+    pub result_detail: HistoryDetail,
 }
 
 /// Quality of history support used for this request.
@@ -465,9 +483,68 @@ pub struct HistoryOutput {
     pub result: Option<CommandResult>,
     /// History events projected from the reply batch.
     pub events: Vec<crate::agent::journal::IrcEvent>,
+    /// Logical chat messages in `messages` mode, instead of journal events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<ChatMessage>>,
     /// Detail actually included in this result. This is `full` after a command
     /// failure because diagnostic replies are never discarded.
-    pub result_detail: ToolResultDetail,
+    pub result_detail: HistoryDetail,
+}
+
+/// Search one joined channel using the server's `soju.im/search` index.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchInput {
+    /// Opaque handle returned by `irc.connect`.
+    pub agent_id: AgentId,
+    /// Required channel. This tool never searches direct messages.
+    pub channel: ChannelName,
+    /// Words to find, interpreted by the IRC server.
+    pub text: String,
+    /// Optional sender nickname, not an account identifier.
+    pub from: Option<Nickname>,
+    /// Lower server time bound (RFC 3339).
+    pub after: Option<Timestamp>,
+    /// Upper server time bound (RFC 3339).
+    pub before: Option<Timestamp>,
+    /// Maximum messages requested; the server can cap the result further.
+    #[serde(default = "default_event_limit")]
+    pub limit: usize,
+    /// Milliseconds to wait for completion. Must be between 1 and the
+    /// configured maximum, 30000 by default.
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// Channel search results in server order.
+#[derive(Clone, Debug, JsonSchema, Serialize)]
+pub struct SearchOutput {
+    /// Command envelope, retaining wire diagnostics on failure.
+    pub result: CommandResult,
+    /// Logical hits, not individual multiline frames.
+    pub messages: Vec<ChatMessage>,
+}
+
+/// Text, attribution and stable references shared by search and history.
+#[derive(Clone, Debug, JsonSchema, Serialize)]
+pub struct ChatMessage {
+    /// Server-assigned message ID, when available.
+    pub msgid: Option<String>,
+    /// Server time, never an inferred local time.
+    pub at: Option<Timestamp>,
+    /// Nickname as displayed when sent.
+    pub source: String,
+    /// Server-reported account, not inferred from the nickname.
+    pub account: Option<String>,
+    /// IRC target as returned by the server.
+    pub target: String,
+    /// Distinguishes ordinary text, actions, and notices.
+    pub class: EventClass,
+    /// Reassembled message text.
+    pub text: String,
+    /// Parent message ID, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 /// Typed common server query.

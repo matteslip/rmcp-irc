@@ -36,7 +36,9 @@ gateway never confuses caller identity with IRC identity: `agent_id` still
 selects the IRC actor. On shared HTTP, however, each agent and watch handle is
 bound to the caller owner that created it. Other owners cannot list, read,
 subscribe to, or operate that handle; an unauthorized handle is reported the
-same way as a missing one. Stdio has one trusted local owner.
+same way as a missing one. Stdio has one trusted local owner. Optional HTTP
+profiles bind the owner's SASL configuration to the actor before registration.
+The HTTP handler and its routers are shared; credentials are checked per request.
 
 ## Component responsibilities
 
@@ -67,7 +69,7 @@ own handler instance.
 4. It resolves nickname collisions using caller fallbacks and bounded suffix
    attempts.
 5. It waits for `RPL_WELCOME` and a complete MOTD response.
-6. It joins requested channels and finishes state synchronization.
+6. It waits for its own JOIN in each requested channel before reporting membership.
 7. The gateway publishes the handle and returns the connection result.
 8. `irc.disconnect` removes the handle, attempts `QUIT`, closes DCC sessions,
    and stops the actor.
@@ -219,5 +221,6 @@ and presence events cannot be recovered.
 
 Stdio exits on EOF. HTTP stops on process cancellation. Actor shutdown attempts
 `QUIT`, closes direct sockets, marks observable DCC sessions terminal, and
-invalidates the agent handle. Credentials are resolved only for connection
-setup and are excluded from logs, events, resources, and tool results.
+invalidates the agent handle. Profile tokens are read at startup and IRC
+credentials at connection setup. Neither belongs in logs, events, resources
+or tool results.

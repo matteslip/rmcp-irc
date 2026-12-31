@@ -177,7 +177,7 @@ impl AttentionSelection {
         // rule below: a self-issued TOPIC or MODE is a `channel.state` event, so
         // checking it only on the conversational path would leave an agent
         // waking itself up every time it curated a channel.
-        if event.authored_by_me {
+        if event.authored_by_me || event.explicit_playback() {
             return false;
         }
         // Sparse lifecycle signals are relevant even when gateway-internal. A

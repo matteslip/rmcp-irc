@@ -371,6 +371,12 @@ pub struct AttentionEvent {
     /// Registered account from `account-tag`, when present. Missing remains
     /// unknown rather than proving the sender is an agent.
     pub source_account: Option<String>,
+    /// Message ID to use for a reply or history lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msgid: Option<String>,
+    /// Parent message ID, when this is a reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     /// Conversational text, when present.
     pub text: Option<String>,
     /// Whether the event addressed the owning agent.
@@ -392,6 +398,8 @@ impl AttentionEvent {
                 target: conversation.target,
                 source: conversation.source,
                 source_account: conversation.source_account,
+                msgid: conversation.msgid,
+                reply_to: conversation.reply_to,
                 text: conversation.text,
                 mentions_me: conversation.mentions_me,
                 summary: conversation.summary,
@@ -403,6 +411,9 @@ impl AttentionEvent {
                 "connection state changed to {}",
                 serialized_name(&connection.state)
             ),
+            Some(EventPayload::HistoryGap { history_gap }) => {
+                format!("History gap: {history_gap}")
+            }
             Some(EventPayload::Motd(_)) => "server MOTD changed; reread the MOTD resource".into(),
             Some(EventPayload::Pressure(pressure)) => format!(
                 "journal pressure evicted {} record(s) since the previous report",
@@ -440,6 +451,8 @@ impl AttentionEvent {
             target: event.target.clone(),
             source: None,
             source_account: None,
+            msgid: None,
+            reply_to: None,
             text: None,
             mentions_me: event.mentions_me,
             summary: Some(summary),
