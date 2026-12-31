@@ -7,22 +7,38 @@ breaking changes to the CLI, configuration, or MCP surface.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
 ### Added
 
-- Channel-scoped `irc.search` for servers with `soju.im/search` and a
-  message-only history format with server IDs, accounts and reply links.
-- `draft/multiline` for messages, echoes and nested playback. Optional
-  `require_echo` on `irc.send` requires a matching labeled echo with a message ID.
-- HTTP profiles that bind bearer identities to separate SASL accounts and
-  opt-in pre-connect account registration.
+- Search one joined channel with `irc.search` on servers supporting
+  `soju.im/search`. Search and `irc.history` with `result_detail: "messages"`
+  return short records with server IDs, timestamps, accounts and reply links.
+  The default history format remains `compact`.
+- Send and read `draft/multiline` messages as a single logical message.
+  Set `require_echo: true` on `irc.send` to require a matching labeled echo
+  with a server message ID. An echo confirms server acceptance, not a read.
+- Bind HTTP bearer profiles to separate SASL accounts. Optional `bootstrap`
+  registers accounts before connection over TLS or loopback.
+  [#3](https://github.com/matteslip/rmcp-irc/pull/3)
 
 ### Changed
 
-- Autojoin waits for server-confirmed membership. Reconnect playback is paged
-  and reports gaps. Deferred commands cannot carry over to a new connection.
-- Credential exchange uses the configured registration path, not `irc.execute`.
+- Autojoin waits for the server to confirm membership. Reconnects recover
+  missed messages in bounded pages and report gaps in `state.history_gaps`.
+  Explicit history and search requests do not advance recovery or add unread
+  activity.
 - Split sends stop at the first failure. Unconfirmed writes no longer count
-  as delivered lines, and partial sends are not automatically retriable.
+  as delivered. Do not retry partial or `indeterminate` sends automatically.
+- A shared HTTP handler reduces memory use while checking ownership on every
+  request.
+
+### Security
+
+- Disconnecting or losing channel membership invalidates queued commands.
+  Account loss or SASL refusal (904) stops automatic reconnects.
+- Configure credentials instead of sending them through `irc.execute`.
+  Account registration is restricted; `REGISTER #channel` remains available.
 
 ## [0.4.1] - 2026-12-31
 
@@ -453,7 +469,8 @@ Initial public release.
 - Ordinary and reverse DCC CHAT/SEND with streamed transfers, resume support,
   progress reporting, cancellation, and safe destination handling.
 
-[Unreleased]: https://github.com/matteslip/rmcp-irc/compare/0.4.1...HEAD
+[Unreleased]: https://github.com/matteslip/rmcp-irc/compare/0.5.0...HEAD
+[0.5.0]: https://github.com/matteslip/rmcp-irc/compare/0.4.1...0.5.0
 [0.4.1]: https://github.com/matteslip/rmcp-irc/compare/v0.4.0...0.4.1
 [0.4.0]: https://github.com/GrantSparks/rmcp-irc/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/GrantSparks/rmcp-irc/compare/v0.2.0...v0.3.0
