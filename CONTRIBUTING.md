@@ -103,7 +103,7 @@ and a package payload inspection. Beta is an early-warning job; the aggregate
 
 ## Releases
 
-Maintainers publish releases by pushing a `vX.Y.Z` tag; see
+This fork publishes GitHub releases with `X.Y.Z` tags; see
 [RELEASING.md](RELEASING.md). While the crate is below `1.0.0`, a minor bump
 may carry breaking changes, so record them under `## [Unreleased]` in
-CHANGELOG.md as they land rather than at release time.
+[CHANGELOG.md](CHANGELOG.md) as they land rather than at release time.

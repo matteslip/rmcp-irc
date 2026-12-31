@@ -1,7 +1,12 @@
 # Releasing rmcp-irc
 
-These instructions apply to upstream only. This fork sets `publish = false`
-and does not publish to crates.io.
+This fork publishes GitHub releases only. Keep `publish = false`. Use a bare
+`X.Y.Z` tag, not `vX.Y.Z`: the `v` prefix triggers the upstream crates.io
+workflow. Update `Cargo.toml`, `Cargo.lock` and [CHANGELOG.md](CHANGELOG.md)
+together. Tag the tested `main` commit and use the matching changelog section
+as the GitHub release notes.
+
+## Upstream crates.io procedure (not used by this fork)
 
 Publication to crates.io is irreversible. Run a release only from a clean
 `main` commit whose pull request passed every required CI job.
