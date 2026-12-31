@@ -12,7 +12,26 @@ and a single image that carries Ergo and the gateway together.
 | `entrypoint.sh` | Supervisor that runs both processes as one service. |
 | `rmcp-irc.toml` | Gateway configuration baked into that image. |
 
-The separate-container quick start is in the [main README](../../README.md).
+## Separate containers
+
+From the repository root, start Ergo on an internal network:
+
+    mkdir -p .local/ergo
+    cp examples/docker/ergo/* .local/ergo/
+    docker network create --internal rmcp-irc-net
+    docker run -d --name rmcp-irc-ergo --restart unless-stopped \
+      --network rmcp-irc-net --network-alias irc \
+      --user "$(id -u):$(id -g)" \
+      --mount type=bind,src="$PWD/.local/ergo",dst=/ircd \
+      ghcr.io/ergochat/ergo@sha256:72db5b93b437ea0512fb79d9d4d035f0916ccba07ed736dec19e8d5b5a73f972
+
+Attach the container running the gateway:
+
+    docker network connect rmcp-irc-net MY_DEV_CONTAINER
+
+The gateway defaults to `irc:6667` over plain TCP on this network. No IRC
+port is published to the host. See the [quick start](../../README.md#quick-start)
+for installation.
 
 ## Single-container image
 
@@ -57,10 +76,9 @@ The Codex CLI reaches the same endpoint with
 protocol this gateway requires; Claude Code needs no such flag. See the README's
 [Register with an MCP client](../../README.md#register-with-an-mcp-client) section.
 
-No port is published to the host or the LAN. **Streamable HTTP has no built-in
-MCP authentication**, and agent IDs are routing handles rather than credentials:
-every container attached to the network can drive every agent on the gateway.
-Keep the network internal, or put an access-control layer in front of it.
+No port is published to the host or the LAN. **This example does not configure
+bearer tokens.** Every attached container can control every agent. Keep the
+network internal and attach only trusted clients.
 
 ## Behavior
 
