@@ -87,7 +87,7 @@ impl BatchTracker {
         let mut lineage = Vec::new();
         let mut current = Some(id);
         while let Some(id) = current {
-            let Some(batch) = self.active.get(id) else {
+            let Some(batch) = self.get(id) else {
                 break;
             };
             lineage.push(batch.clone());

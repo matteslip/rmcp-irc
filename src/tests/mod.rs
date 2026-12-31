@@ -6,5 +6,6 @@ mod foundation;
 mod gateway_integration;
 mod irc_protocol;
 mod output_schema;
+mod profiles;
 mod streamable_http;
 mod subscriptions;

@@ -314,7 +314,7 @@ pub fn descriptors_for_agent(
         .filter_map(|(_, uri)| AgentResourceUri::from_str(uri).ok())
         .map(|uri| describe(&uri, last_modified))
         .collect();
-    for channel in state.channels.values() {
+    for channel in state.channels.values().filter(|channel| channel.joined) {
         for kind in [
             ResourceKind::Channel(channel.name.clone()),
             ResourceKind::ChannelMembers(channel.name.clone()),
@@ -677,6 +677,7 @@ impl AgentSnapshot {
         self.state
             .channels
             .get(&case_mapping.fold(requested))
+            .filter(|channel| channel.joined)
             .cloned()
             .ok_or_else(|| ResourceLookupError::Channel(requested.to_owned()))
     }

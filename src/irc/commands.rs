@@ -700,6 +700,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         mapping: MappingGrade::Passthrough,
     },
     CommandSpec {
+        name: "SEARCH",
+        phase: CommandPhase::Registered,
+        required_capabilities: &["soju.im/search", "batch"],
+        response: ResponseStrategy::Batch {
+            expected_type: "soju.im/search",
+        },
+        degraded_response: ResponseStrategy::Unconfirmed,
+        state_effects: StateEffects::None,
+        privilege: PrivilegeClass::Normal,
+        mapping: MappingGrade::Native,
+    },
+    CommandSpec {
         name: "CHATHISTORY",
         phase: CommandPhase::Registered,
         required_capabilities: CHATHISTORY,

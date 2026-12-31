@@ -190,6 +190,11 @@ pub enum EventPayload {
     Motd(MotdState),
     /// Connection lifecycle transition.
     Connection(ConnectionEvent),
+    /// Automatic reconnect playback could not establish continuity for the event target.
+    HistoryGap {
+        /// Why the server history may be incomplete.
+        history_gap: String,
+    },
     /// A DCC session snapshot.
     DccSession(DccSession),
     /// Progress of a DCC transfer.
@@ -254,6 +259,8 @@ pub enum CorrelationRole {
     Request,
     /// A line the server sent in answer to it.
     Response,
+    /// Automatic reconnect playback, not a caller's archive query.
+    Recovery,
 }
 
 /// Correlation metadata retained after a command collector completes.
@@ -337,6 +344,14 @@ pub struct IrcEvent {
     /// inbound carrying the agent's own nickname as its source.
     #[serde(default)]
     pub authored_by_me: bool,
+}
+
+impl IrcEvent {
+    /// A caller's archive query, not a live message or automatic recovery.
+    pub(crate) fn explicit_playback(&self) -> bool {
+        self.origin == EventOrigin::History
+            && self.correlation.role != Some(CorrelationRole::Recovery)
+    }
 }
 
 /// Optional filters applied during a cursor read.
@@ -489,8 +504,6 @@ pub struct ActivityQuery {
     pub selections: Vec<CursorQuery>,
     /// Mapping used to fold each counted event's own target into a key.
     pub case_mapping: CaseMapping,
-    /// The agent's own folded nickname, so nothing it said is ever unread.
-    pub folded_nickname: Option<String>,
     /// How many of the newest counted records addressed to the agent to return
     /// alongside the counts.
     pub inline_mentions: usize,
@@ -507,26 +520,16 @@ impl ActivityQuery {
     /// depend on how many tools the caller had just run, which is precisely the
     /// impurity this whole mechanism promises not to have.
     fn counts(&self, event: &IrcEvent) -> bool {
-        if event.direction == EventDirection::Outbound || self.spoke_it(event) {
+        if event.direction == EventDirection::Outbound
+            || event.explicit_playback()
+            || event.authored_by_me
+            || event.verbosity == EventVerbosity::Wire
+        {
             return false;
         }
         self.selections
             .iter()
             .any(|selection| selection.selects(event))
-    }
-
-    /// Whether the agent itself is the speaker of this record.
-    fn spoke_it(&self, event: &IrcEvent) -> bool {
-        let Some(nickname) = self.folded_nickname.as_ref() else {
-            return false;
-        };
-        let Some(EventPayload::Irc(projection)) = event.semantic.as_ref() else {
-            return false;
-        };
-        projection
-            .event
-            .source()
-            .is_some_and(|source| self.case_mapping.fold(&source.name) == *nickname)
     }
 }
 
@@ -569,29 +572,6 @@ impl EventFilter {
                 .mentions_me
                 .is_none_or(|value| event.mentions_me == value)
     }
-}
-
-/// Whether one semantic event was written by `nickname` itself.
-///
-/// With `echo-message` negotiated a server returns the agent's own message as
-/// ordinary inbound traffic, so the source nickname is the only thing that
-/// separates what the agent said from what it was told.
-pub fn authored_by_nickname(
-    event: &SemanticEvent,
-    nickname: &str,
-    case_mapping: CaseMapping,
-) -> bool {
-    if nickname.is_empty() {
-        return false;
-    }
-    let source = match event {
-        SemanticEvent::MessageChannel { source, .. }
-        | SemanticEvent::MessagePrivate { source, .. }
-        | SemanticEvent::MessageAction { source, .. }
-        | SemanticEvent::MessageNotice { source, .. } => source,
-        _ => return false,
-    };
-    case_mapping.fold(&source.name) == case_mapping.fold(nickname)
 }
 
 /// Decide whether an inbound message is addressed to the agent itself.

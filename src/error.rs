@@ -79,6 +79,10 @@ pub enum GatewayError {
     #[error("agent is not connected: {0}")]
     NotConnected(AgentId),
 
+    /// The server refused or revoked a configured account. Never retry automatically.
+    #[error("IRC authentication failed: {0}")]
+    Authentication(String),
+
     /// Initial registration failed and no handle was published.
     #[error("IRC guest registration failed: {message}")]
     Registration {
@@ -144,7 +148,9 @@ impl GatewayError {
             Self::InvalidMessage(_) => ErrorKind::Validation,
             Self::ResourceLimit(_) => ErrorKind::ResourceLimit,
             Self::NotConnected(_) => ErrorKind::NotConnected,
-            Self::Registration { .. } | Self::NicknameUnavailable { .. } => ErrorKind::Registration,
+            Self::Authentication(_)
+            | Self::Registration { .. }
+            | Self::NicknameUnavailable { .. } => ErrorKind::Registration,
             Self::TimedOut(_) => ErrorKind::TimedOut,
             Self::Indeterminate(_) => ErrorKind::Indeterminate,
             Self::Dcc(_) => ErrorKind::Dcc,

@@ -50,9 +50,8 @@ Every HTTP response uses `Cache-Control: private, no-store`.
 | `server_password` | credential reference | absent | Optional IRC PASS value required by the endpoint. |
 | `sasl` | table | absent | Optional SASL PLAIN identity required by the endpoint. |
 
-Guest `NICK`/`USER` registration is always the normal flow. PASS and SASL are
-endpoint compatibility settings, not MCP caller authentication or persistent
-IRC account provisioning.
+`NICK`/`USER` registration is independent of MCP authentication. Optional PASS
+and SASL credentials apply to every connection unless you use HTTP profiles.
 
 ### Credential references
 
@@ -74,6 +73,42 @@ resources, events, or captured test fixtures.
 
 TLS uses the operating system's native CA certificates and verifies the
 certificate and hostname.
+
+### HTTP profiles
+
+For one shared HTTP gateway with distinct IRC accounts, bind each bearer to a
+SASL identity in the configuration, not in `irc.connect`:
+
+```toml
+[irc]
+host = "irc.example.net"
+port = 6697
+transport = "tls"
+
+[[mcp.profiles]]
+bearer_token = { env = "ALICE_TOKEN" }
+sasl = { username = "alice", password = { env = "ALICE_PASSWORD" } }
+
+[[mcp.profiles]]
+bearer_token = { env = "BOB_TOKEN" }
+sasl = { username = "bob", password = { env = "BOB_PASSWORD" } }
+```
+
+Use a different token and account for each profile. The gateway resolves the
+bearer tokens at startup and identifies the caller on each request. All agents
+created by that caller use the same profile, including after reconnect. Profiles
+cannot be combined with stdio, `irc.sasl`, or `--http-bearer-token`. Without
+profiles the latter still isolates MCP handles but shares the IRC configuration.
+
+### Account registration
+
+Account creation is **off by default**. With a server supporting pre-connect
+`draft/account-registration` and custom account names, set `bootstrap = true`
+inside an individual `sasl` table (an HTTP profile or `irc.sasl` for stdio).
+Use TLS or a literal loopback IP. The server must accept registration without
+email verification. A fresh actor attempts to register the configured name;
+if that account already exists it must authenticate with SASL PLAIN. A reconnect
+uses SASL only. A refusal never falls back to a guest or another account.
 
 ## `[onboarding]`: guest defaults
 

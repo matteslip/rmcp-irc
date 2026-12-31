@@ -36,11 +36,15 @@ pub struct CompactEvent {
     pub target: Option<String>,
     /// Case-preserved nickname that produced it, when one is known.
     pub source: Option<String>,
-    /// Registered IRC account reported by `account-tag`, when present. On the
-    /// configured collaboration network an account identifies a human; a
-    /// missing value remains unknown rather than proving the sender is an
-    /// agent.
+    /// Registered IRC account reported by `account-tag`, when present.
+    /// Whether this identifies a human depends on the network's policy.
     pub source_account: Option<String>,
+    /// Message ID to use for a reply or history lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msgid: Option<String>,
+    /// Parent message ID, when this is a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     /// Conversational text, when the event carries any.
     pub text: Option<String>,
     /// Whether the event is addressed to the owning agent.
@@ -69,7 +73,15 @@ impl CompactEvent {
             // Everything else is protocol or gateway bookkeeping.
             _ => return None,
         };
+        let (msgid, reply_to) = match &event.semantic {
+            Some(EventPayload::Irc(projection)) => {
+                (projection.msgid.clone(), projection.reply_to.clone())
+            }
+            _ => (None, None),
+        };
         Some(Self {
+            msgid,
+            reply_to,
             cursor: event.cursor.clone(),
             at: event.server_time.unwrap_or(event.received_at),
             class: event.class,

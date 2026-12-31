@@ -7,6 +7,8 @@ pub mod commands;
 pub mod correlation;
 pub mod history;
 pub mod isupport;
+pub mod multiline;
+pub mod playback;
 pub mod registration;
 pub mod semantic;
 pub mod target;

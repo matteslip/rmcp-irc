@@ -31,7 +31,7 @@ pub enum ConnectionState {
     Ready,
     /// Reconnect backoff or resynchronization is active.
     Reconnecting,
-    /// Actor stopped after a terminal failure.
+    /// IRC stopped after a terminal failure; a published handle can still be closed.
     TerminalError,
 }
 
@@ -116,6 +116,9 @@ pub struct MemberState {
 pub struct ChannelState {
     /// Case-preserved channel name.
     pub name: String,
+    /// A live self JOIN confirmed membership on this connection. Queries alone do not.
+    #[serde(default)]
+    pub joined: bool,
     /// Latest topic text.
     pub topic: Option<String>,
     /// Nickname that set the topic, when known.
@@ -152,8 +155,11 @@ pub struct AgentState {
     pub connected_since: Option<Timestamp>,
     /// Own identity and presence.
     pub identity: IdentityState,
-    /// Joined channels keyed by canonical comparison key.
+    /// Observed channels keyed by canonical comparison key; check `joined` for membership.
     pub channels: BTreeMap<String, ChannelState>,
+    /// Channels with incomplete history recovery on this connection, and why.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history_gaps: BTreeMap<String, String>,
     /// Monitored nick presence keyed by canonical comparison key.
     pub monitored_presence: BTreeMap<String, bool>,
     /// Latest MOTD.
@@ -178,6 +184,7 @@ impl AgentState {
             connected_since: None,
             identity: IdentityState::default(),
             channels: BTreeMap::new(),
+            history_gaps: BTreeMap::new(),
             monitored_presence: BTreeMap::new(),
             motd: MotdState::default(),
             reconnect: ReconnectState::default(),
@@ -190,6 +197,11 @@ impl AgentState {
     /// Update lifecycle state and snapshot time together.
     pub fn set_connection_state(&mut self, state: ConnectionState, now: Timestamp) {
         self.connection_state = state;
+        if state != ConnectionState::Ready {
+            self.registered = false;
+            self.connected_since = None;
+            self.channels.clear();
+        }
         self.snapshot_at = now;
     }
 
@@ -198,6 +210,16 @@ impl AgentState {
         &mut self,
         projection: &SemanticProjection,
         cursor: EventCursor,
+        case_mapping: CaseMapping,
+        now: Timestamp,
+    ) {
+        self.reduce_observed(projection, case_mapping, now);
+        self.through_cursor = Some(cursor);
+    }
+
+    pub(super) fn reduce_observed(
+        &mut self,
+        projection: &SemanticProjection,
         case_mapping: CaseMapping,
         now: Timestamp,
     ) {
@@ -241,7 +263,6 @@ impl AgentState {
             }
             _ => {}
         }
-        self.through_cursor = Some(cursor);
         self.snapshot_at = now;
     }
 
@@ -279,6 +300,7 @@ impl AgentState {
                 if is_self {
                     // A self JOIN starts a fresh authoritative membership
                     // snapshot; subsequent NAMES chunks rebuild the set.
+                    state.joined = true;
                     state.members.clear();
                     // The echoed JOIN carries the hostmask the server will put
                     // in front of this identity's relayed messages, which is

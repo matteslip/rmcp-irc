@@ -54,8 +54,8 @@ not all accept that result variant even when they speak `2026-07-28`.
 ### Caller ownership
 
 Stdio has one trusted local owner. Streamable HTTP identifies an owner by an
-accepted bearer token when `--http-bearer-token` is configured; without
-configured tokens the endpoint is a trusted single-caller endpoint and exposes
+accepted bearer token when `--http-bearer-token` or [HTTP profiles](CONFIGURATION.md#http-profiles)
+are configured; without credentials the endpoint is a trusted single-caller endpoint and exposes
 that same one shared local owner. Agent and watch handles are bound to their
 owner: other owners cannot list, read, subscribe to, or operate them, and an
 unauthorized handle is reported exactly like a missing one. This prevents a
@@ -123,11 +123,9 @@ something to add:
 - `receive_roots` and `default_destination_path` — the configured DCC receive
   roots a retried `irc.dcc.accept` must choose between, and the destination it
   gets if it names a root and nothing else;
-- `delivered_lines` — for an `irc.send` whose logical message became several
-  physical lines, the per-line results of the lines that did reach the server,
-  in the same shape a successful send reports. They are public whatever
-  happened to the rest, so this is where the caller learns the `msgid`s it now
-  owns;
+- `delivered_lines` — for an `irc.send` split into separate messages, only the
+  lines acknowledged before the first failure. Sending stops at that failure.
+  Earlier unconfirmed writes are not listed and must not be blindly repeated;
 - `session` — the last observed DCC session state when a followed transfer's
   agent went away, which is the only remaining record of how far it got.
 
@@ -543,8 +541,9 @@ Input:
 | `channels` | string array | no | Initial channels in addition to configured defaults. |
 | `result_detail` | `compact` or `full` | no | Defaults to `compact`. Compact keeps joined MOTD text but clears duplicate `lines` and `wire_replies`; `full` returns the legacy lossless MOTD inline. |
 
-The operation performs CAP negotiation and guest `NICK`/`USER` registration,
-using PASS or SASL only when configured for the endpoint. Registration-time
+The operation performs CAP negotiation and `NICK`/`USER` registration.
+The gateway selects the configured endpoint or profile credentials; they are
+never parameters of `irc.connect`. Registration-time
 nickname conflicts include numerics 433, 436, and nickname-related 437, plus
 equivalent standard replies.
 
@@ -670,8 +669,10 @@ and `wire_replies` arrays are empty. The linked MOTD resource remains complete;
 degraded connection publishes *when* it will try again rather than only how long
 it decided to wait. Both `delay_ms` and `next_attempt_at` are null once the
 connection is ready. `state.last_error` carries the reason a reconnect failed,
-including the SASL failure numeric with the server's own explanation and the
-nickname candidates a registration attempt exhausted.
+including a SASL failure numeric or the nickname candidates a registration
+attempt exhausted. `state.history_gaps` reports channels where reconnect
+playback could not prove continuity. Channel `joined` describes confirmed
+membership; cached topics and member lists are not evidence of access.
 
 `events` contains the current stream, the retained cursor bounds, and the
 journal's eviction accounting: `retained_events`, `retained_bytes`,
@@ -738,15 +739,24 @@ Input:
 | `tags` | tag array | no | Caller-controlled tags; bridge-managed `label` and `batch` are forbidden. |
 | `reply_to` | string | no | Server message ID being replied to. |
 | `multiline` | `require`, `prefer`, `split`, or `reject_if_too_long` | no | Defaults to `prefer`. |
+| `require_echo` | boolean | no | Require one correlated, server-identified message. Defaults to `false`. |
 | `timeout_ms` | integer | no | Completion deadline; defaults to `10000` and is capped by `limits.max_command_timeout_ms`. |
 | `result_detail` | `compact` or `full` | no | Defaults to `full`; compact keeps lossless replies but sets their duplicate semantic projection to null. |
 
-The gateway does not negotiate the work-in-progress `draft/multiline`
-extension. Splitting occurs only for
-`prefer` or `split`, at UTF-8 and active byte-limit boundaries. `require` and
-`reject_if_too_long` reject an overlong message. The exact advertised token
-remains visible as `observed_unnegotiated`. Required reply semantics are never
-silently downgraded to plain text.
+`prefer` uses a negotiated `draft/multiline` batch for long or LF-separated
+PRIVMSG and NOTICE text. `require` insists on a batch even for short text.
+`split` sends separate messages; `reject_if_too_long` permits just one line.
+Without a usable batch, `prefer` may split at UTF-8 boundaries. Blank lines
+require multiline. Server byte and line limits and the configured local limits
+both apply. `line_count` counts payload lines, not BATCH frames.
+
+With `require_echo: true`, the actor requires `labeled-response`, `echo-message`,
+`message-tags` and confirmed membership for a channel. It will not split the
+publication into separate messages. Success requires a matching self echo,
+including target, text, client tags and a server `msgid`. The ID is returned
+as `result.msgid` in the tool's success envelope. Treat a timeout or an
+`indeterminate` result as unknown: do not automatically resend. Confirmation
+means a server echo, not durable storage or delivery to every reader.
 
 The active byte limit is the body budget minus the `:nick!user@host ` prefix
 the server prepends when it relays the line, so a message is measured against
@@ -760,8 +770,9 @@ client-only `+reply` tag. The full logical text and resulting line count remain
 bounded by `limits.max_message_bytes` and `limits.max_message_parts`.
 
 The actor prefers labels plus `echo-message` so the result can include server
-message IDs and server time. Without an exact confirmation, the outcome is
-`sent_unconfirmed`; any synthetic outbound event has `delivery: unconfirmed`.
+message IDs and server time. Without `echo-message`, an ordinary successful
+write returns `sent_unconfirmed` and the outbound semantic event has
+`origin: synthetic`. It is not a delivery receipt.
 
 ### `irc.history`
 
@@ -788,8 +799,38 @@ been collected.
 history projection, compact successful results retain the command metadata but
 clear `result.replies` and set `result.semantic_result` to `null` rather than
 returning the same records again. Set it to `full` for the legacy repeated
-forms. Failed commands always report `result_detail: "full"` and retain
-collected diagnostic replies regardless of the request.
+forms. Failed commands retain their collected diagnostic replies.
+
+Set `result_detail: "messages"` for short chat records instead of `events`.
+Each entry in `messages` has `msgid`, `at` (server time), `source` (nickname),
+`account`, `target`, `class`, `text`, and optional `reply_to`. Missing server
+metadata is null, never invented. This mode cannot include state events.
+A complete multiline batch counts as one message. A page that cannot be
+assembled from the bounded journal fails rather than reporting partial success.
+
+### `irc.search`
+
+```json
+{
+  "agent_id": "agent-550e8400-e29b-41d4-a716-446655440000",
+  "channel": "#team",
+  "text": "release notes",
+  "limit": 15
+}
+```
+
+The channel must be joined. `text` is required; optional `from` is a nickname,
+`after` and `before` are RFC 3339 server times. `limit` defaults to 100 and
+cannot exceed `limits.max_event_page_size`; `timeout_ms` uses the ordinary
+command deadline. The server may apply a smaller limit. A search requires
+`soju.im/search`, `batch`, and `labeled-response`. No generic command, DM
+search, or local index is used as a fallback.
+
+The result contains the command envelope and `messages` in server order,
+using the same format as message-only history. To read nearby messages, use
+`irc.history` with the `around` selector and a `message_id` anchor. Indexing
+can lag behind delivery, and a hit can outlive the server's history window.
+Neither search nor history acknowledges a read marker.
 
 ### `irc.query`
 
@@ -921,8 +962,10 @@ lossless fallback paths described in this contract.
 
 ### `irc.execute`
 
-This tool encodes any syntactically valid standard, Ergo-specific, operator,
-service, or future IRC command.
+This tool encodes structured standard, operator, service, and extension commands.
+Keep credential exchange in configuration. `PASS`, `AUTHENTICATE`, `VERIFY`,
+`ACCOUNT`, `OPER`, `TOKEN`, and account `REGISTER` are rejected. The separate
+single-parameter `REGISTER #channel` form is supported.
 
 ```json
 {
@@ -1417,6 +1460,7 @@ irc.typing.set              irc.execute                irc.watch.create
 irc.watch.close             irc.events.read            irc.dcc.chat.open
 irc.dcc.chat.send           irc.dcc.send               irc.dcc.accept
 irc.dcc.reject              irc.dcc.cancel             irc.dcc.list
+irc.search
 ```
 
 Complete IRC command coverage belongs in `irc.execute` and the lossless event

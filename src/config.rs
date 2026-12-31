@@ -10,7 +10,10 @@ use std::{
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{GatewayError, Result};
+use crate::{
+    error::{GatewayError, Result},
+    irc::isupport::CaseMapping,
+};
 
 /// Process configuration.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -38,7 +41,12 @@ impl Config {
             GatewayError::Configuration(format!("could not read {}: {error}", path.display()))
         })?;
         let config: Self = toml::from_str(&source).map_err(|error| {
-            GatewayError::Configuration(format!("could not parse {}: {error}", path.display()))
+            // TOML diagnostics can quote a mistakenly inline credential.
+            let location = error
+                .span()
+                .map(|span| format!(" at byte {}", span.start))
+                .unwrap_or_default();
+            GatewayError::Configuration(format!("could not parse {}{location}", path.display()))
         })?;
         config.validate()?;
         Ok(config)
@@ -167,18 +175,30 @@ impl Config {
             reference.validate("irc.server_password")?;
         }
         if let Some(sasl) = &self.irc.sasl {
-            if sasl.username.trim().is_empty() {
+            sasl.validate(&self.irc)?;
+        }
+        if let Some(profiles) = &self.mcp.profiles {
+            if profiles.is_empty() || self.irc.sasl.is_some() {
                 return Err(GatewayError::Configuration(
-                    "irc.sasl.username must not be empty".into(),
+                    "mcp.profiles must be nonempty and cannot be combined with irc.sasl".into(),
                 ));
             }
-            sasl.password.validate("irc.sasl.password")?;
+            let mut accounts = BTreeSet::new();
+            for profile in profiles {
+                profile.bearer_token.validate("mcp.profiles.bearer_token")?;
+                profile.sasl.validate(&self.irc)?;
+                if !accounts.insert(CaseMapping::Rfc1459.fold(&profile.sasl.username)) {
+                    return Err(GatewayError::Configuration(
+                        "mcp.profiles must use distinct SASL accounts".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
 
-    /// Resolve optional endpoint credentials immediately before connecting.
-    pub fn resolve_credentials(&self) -> Result<ResolvedCredentials> {
+    /// Resolve the endpoint password and the actor's bound SASL identity on each attempt.
+    pub fn resolve_credentials(&self, sasl: Option<&SaslConfig>) -> Result<ResolvedCredentials> {
         Ok(ResolvedCredentials {
             server_password: self
                 .irc
@@ -186,10 +206,7 @@ impl Config {
                 .as_ref()
                 .map(CredentialRef::resolve)
                 .transpose()?,
-            sasl: self
-                .irc
-                .sasl
-                .as_ref()
+            sasl: sasl
                 .map(|sasl| {
                     Ok(ResolvedSasl {
                         username: sasl.username.clone(),
@@ -318,22 +335,25 @@ impl std::fmt::Debug for CredentialRef {
 
 impl CredentialRef {
     fn validate(&self, field: &str) -> Result<()> {
-        if self.env.trim().is_empty() {
+        if self.env.trim().is_empty() || self.env.contains(['=', '\0']) {
             return Err(GatewayError::Configuration(format!(
-                "{field}.env must not be empty"
+                "{field}.env must be a nonempty environment variable name"
             )));
         }
         Ok(())
     }
 
-    fn resolve(&self) -> Result<SecretString> {
-        let value = env::var(&self.env).map_err(|error| {
+    /// Read a nonempty credential without exposing its contents in diagnostics.
+    pub fn resolve(&self) -> Result<SecretString> {
+        let value = env::var(&self.env)
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        value.map(SecretString::from).ok_or_else(|| {
             GatewayError::Configuration(format!(
-                "credential environment variable {} is unavailable: {error}",
+                "credential environment variable {} is unavailable or empty",
                 self.env
             ))
-        })?;
-        Ok(SecretString::from(value))
+        })
     }
 }
 
@@ -345,6 +365,53 @@ pub struct SaslConfig {
     pub username: String,
     /// Password supplied through an environment-variable reference.
     pub password: CredentialRef,
+    /// Register the named account before the initial connection, never on reconnect.
+    #[serde(default)]
+    pub bootstrap: bool,
+}
+
+impl SaslConfig {
+    fn validate(&self, endpoint: &IrcEndpoint) -> Result<()> {
+        if self.username.trim().is_empty() || self.username.contains('\0') {
+            return Err(GatewayError::Configuration(
+                "SASL username must be nonempty and cannot contain NUL".into(),
+            ));
+        }
+        if self.bootstrap {
+            if self.username == "*"
+                || self.username.starts_with(':')
+                || self
+                    .username
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(GatewayError::Configuration(
+                    "SASL bootstrap requires an explicit account name".into(),
+                ));
+            }
+            if matches!(endpoint.transport, IrcTransport::Plain)
+                && !endpoint
+                    .host
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            {
+                return Err(GatewayError::Configuration(
+                    "SASL bootstrap requires TLS or a literal loopback IP address".into(),
+                ));
+            }
+        }
+        self.password.validate("sasl.password")
+    }
+}
+
+/// One authenticated HTTP caller and its exclusive upstream identity.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerProfile {
+    /// Bearer credential resolved once at startup.
+    pub bearer_token: CredentialRef,
+    /// IRC account used for all of this caller's agents.
+    pub sasl: SaslConfig,
 }
 
 /// Endpoint credentials resolved for one connection attempt.
@@ -543,9 +610,11 @@ impl Default for ReconnectConfig {
 }
 
 /// Policy for how the MCP surface behaves, independently of IRC.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpConfig {
+    /// Exclusive HTTP bearer-to-SASL bindings, instead of the legacy shared identity.
+    pub profiles: Option<Vec<CallerProfile>>,
     /// Require an explicit human confirmation before `irc.kick` or
     /// `irc.message.redact` takes effect.
     ///
@@ -572,6 +641,7 @@ pub struct McpConfig {
 impl Default for McpConfig {
     fn default() -> Self {
         Self {
+            profiles: None,
             confirm_destructive: false,
             activity_hints: true,
         }
@@ -793,6 +863,53 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         Config::default().validate().expect("default config");
+    }
+
+    #[test]
+    fn profiles_require_distinct_accounts_and_no_global_identity() {
+        let source = r#"
+            [[mcp.profiles]]
+            bearer_token = { env = "TOKEN" }
+            sasl = { username = "alice", password = { env = "PASSWORD" } }
+        "#;
+        let mut config: Config = toml::from_str(source).expect("profile");
+        config.validate().expect("valid");
+        let profile = &config.mcp.profiles.as_ref().unwrap()[0];
+        assert!(!profile.sasl.bootstrap);
+        config.irc.sasl = Some(profile.sasl.clone());
+        assert!(config.validate().is_err());
+        config.irc.sasl = None;
+        let mut repeated = profile.clone();
+        repeated.sasl.username = "ALICE".into();
+        config.mcp.profiles.as_mut().unwrap().push(repeated);
+        assert!(config.validate().is_err());
+        config.mcp.profiles = Some(Vec::new());
+        assert!(config.validate().is_err());
+        assert!(
+            toml::from_str::<Config>(&source.replace("{ env = \"TOKEN\" }", "\"raw\"")).is_err()
+        );
+    }
+
+    #[test]
+    fn account_bootstrap_requires_a_fixed_name_and_secure_transport() {
+        let mut config: Config = toml::from_str(
+            r#"[irc.sasl]
+            username = "alice"
+            password = { env = "PASSWORD" }
+            bootstrap = true"#,
+        )
+        .expect("parse");
+        config.irc.host = "localhost".into();
+        assert!(config.validate().is_err());
+        config.irc.host = "::1".into();
+        config.validate().expect("literal loopback");
+        config.irc.host = "irc.example".into();
+        config.irc.transport = IrcTransport::Tls;
+        config.validate().expect("TLS");
+        for invalid in ["*", "", "bad name", ":bad", "bad\0name"] {
+            config.irc.sasl.as_mut().unwrap().username = invalid.into();
+            assert!(config.validate().is_err());
+        }
     }
 
     /// Build a configuration whose only non-default part is its receive roots.

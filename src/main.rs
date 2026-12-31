@@ -43,20 +43,20 @@ verified responder-backed delivery from an adapter that owns a resumable model c
 neither the notification-backed nor responder-backed state is verified, close the watch and \
 disconnect before yielding; report the foreground-only state rather than standby.";
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(name = "irc-mcp", version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 enum Command {
     /// Serve the same MCP handler over stdio or Streamable HTTP.
     Serve(ServeArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 struct ServeArgs {
     /// MCP transport.
     #[arg(long, value_enum, default_value_t = Transport::Stdio)]
@@ -117,7 +117,16 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             config
         }
     };
-    let gateway = Arc::new(Gateway::new(config));
+    let (gateway, callers) = match args.transport {
+        Transport::Stdio => {
+            if config.mcp.profiles.is_some() {
+                anyhow::bail!("mcp.profiles requires --transport http");
+            }
+            (Gateway::new(config), CallerPolicy::Local)
+        }
+        Transport::Http => Gateway::for_http(config, &args.http_bearer_token)?,
+    };
+    let gateway = Arc::new(gateway);
 
     let result = match args.transport {
         Transport::Stdio => {
@@ -138,7 +147,6 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         }
         Transport::Http => {
             let (allowed_hosts, allowed_origins) = http_security(&args)?;
-            let callers = CallerPolicy::http(&args.http_bearer_token);
             serve_http(
                 gateway.clone(),
                 args.listen,
@@ -219,14 +227,10 @@ pub(crate) fn http_service(
     callers: CallerPolicy,
     cancellation: CancellationToken,
 ) -> axum::Router {
-    let service: StreamableHttpService<IrcMcpService, LocalSessionManager> =
+    let handler = Arc::new(IrcMcpService::with_caller_policy(gateway, callers));
+    let service: StreamableHttpService<Arc<IrcMcpService>, LocalSessionManager> =
         StreamableHttpService::new(
-            move || {
-                Ok(IrcMcpService::with_caller_policy(
-                    gateway.clone(),
-                    callers.clone(),
-                ))
-            },
+            move || Ok(handler.clone()),
             Default::default(),
             StreamableHttpServerConfig::default()
                 .with_legacy_session_mode(false)

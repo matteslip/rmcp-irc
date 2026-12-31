@@ -38,7 +38,10 @@ use crate::{
     agent::AgentId,
     agent::{
         actor::{CompletionMode, ConnectMilestone},
-        journal::{EventClass, EventCursor, EventFilter, EventOrigin},
+        journal::{
+            CursorStatus, EventClass, EventCursor, EventFilter, EventOrigin, EventPayload,
+            EventVerbosity, IrcEvent,
+        },
     },
     config::ClientIdentity,
     dcc::session::{DccDirection, DccSession, DccSessionId, DccState},
@@ -907,10 +910,7 @@ impl IrcMcpService {
         )
     )]
     async fn irc_send(&self, Parameters(input): Parameters<SendInput>) -> CallToolResult {
-        match self.send_message(input).await {
-            Ok(output) => send_tool_result(output),
-            Err(error) => tool_error(error),
-        }
+        self.send_message(input).await.unwrap_or_else(tool_error)
     }
 
     /// Read server-backed channel or private-message history.
@@ -946,6 +946,27 @@ impl IrcMcpService {
                     ));
                 }
                 command_tool_result_with_content(summary, &output, failure, content)
+            }
+            Err(error) => tool_error(error),
+        }
+    }
+
+    /// Search server-retained messages in one joined channel.
+    #[tool(
+        name = "irc.search",
+        description = "Search a joined IRC channel by text, optional nickname and server time. Requires soju.im/search. Returns message IDs for replies and history lookups.",
+        output_schema = envelope_schema::<SearchOutput>(),
+        annotations(title = "Search channel history", read_only_hint = true, open_world_hint = true)
+    )]
+    async fn irc_search(&self, Parameters(input): Parameters<SearchInput>) -> CallToolResult {
+        match self.search(input).await {
+            Ok(output) => {
+                let failure = command_failure(&output.result);
+                command_tool_result(
+                    format!("Channel search: {:?}.", output.result.outcome),
+                    &output,
+                    failure,
+                )
             }
             Err(error) => tool_error(error),
         }
@@ -1994,7 +2015,7 @@ impl IrcMcpService {
         }
     }
 
-    /// Execute any syntactically valid structured IRC command.
+    /// Execute a structured IRC command outside the credential exchange.
     #[tool(
         name = "irc.execute",
         description = "Execute a structured IRC command without accepting raw CRLF-delimited lines.",
@@ -2007,6 +2028,21 @@ impl IrcMcpService {
         )
     )]
     async fn irc_execute(&self, Parameters(input): Parameters<ExecuteInput>) -> CallToolResult {
+        let credentials = match input.command.to_ascii_uppercase().as_str() {
+            // Some servers also use REGISTER <channel> for channel ownership.
+            "REGISTER" => {
+                input.trailing.is_some()
+                    || !matches!(input.params.as_slice(), [name]
+                if crate::irc::target::ChannelName::new(name.as_str()).is_ok())
+            }
+            "PASS" | "AUTHENTICATE" | "VERIFY" | "ACCOUNT" | "OPER" | "TOKEN" => true,
+            _ => false,
+        };
+        if credentials {
+            return tool_error(GatewayError::InvalidMessage(
+                "credential exchange belongs in the gateway configuration".into(),
+            ));
+        }
         let result_detail = input.result_detail;
         let message = OutboundMessage {
             tags: input.tags,
@@ -2378,47 +2414,180 @@ impl IrcMcpService {
         }
     }
 
-    async fn send_message(&self, input: SendInput) -> Result<SendOutput, GatewayError> {
+    async fn send_message(&self, input: SendInput) -> Result<CallToolResult, GatewayError> {
         let result_detail = input.result_detail;
         validate_irc_atom(input.target.as_str(), "target")?;
         let snapshot = self.gateway.snapshot(&input.agent_id).await?;
-        if input.reply_to.is_some() && !capability_active(&snapshot, "message-tags") {
-            return Err(GatewayError::InvalidMessage(
-                "reply_to requires negotiated message-tags".into(),
-            ));
+        if input.reply_to.is_some() {
+            require_capability(&snapshot, "message-tags", "reply_to")?;
+            if !client_tag_allowed(&snapshot, "reply") {
+                return Err(GatewayError::InvalidMessage(
+                    "CLIENTTAGDENY forbids +reply".into(),
+                ));
+            }
         }
         if matches!(input.kind, SendKind::Tagmsg) && !capability_active(&snapshot, "message-tags") {
             return Err(GatewayError::InvalidMessage(
                 "TAGMSG requires negotiated message-tags".into(),
             ));
         }
-        let messages = build_send_messages(
+        let (messages, mut batch) = build_send_messages(
             &input,
             snapshot.line_budget.max_body_bytes,
             relay_prefix_reservation(&snapshot),
             self.gateway.config().limits.max_message_bytes,
             self.gateway.config().limits.max_message_parts,
+            crate::irc::multiline::Limits::negotiated(&snapshot.protocol),
         )?;
+        let batch_lines = batch.as_ref().map(|batch| batch.line_count());
         let mut results = Vec::with_capacity(messages.len());
         for message in messages {
-            results.push(
-                self.execute(
-                    &input.agent_id,
-                    message,
-                    CompletionMode::Auto,
-                    input.timeout_ms,
-                )
-                .await?,
-            );
+            let mode = CompletionMode::Send {
+                require_echo: input.require_echo,
+                multiline: batch.take(),
+            };
+            let result = match self
+                .execute(&input.agent_id, message, mode, input.timeout_ms)
+                .await
+            {
+                Ok(result) => result,
+                Err(error) if results.is_empty() => return Err(error),
+                Err(error) => {
+                    let mut failure = ToolFailure::from_error(&error);
+                    failure.message = format!(
+                        "IRC send stopped on line {}: {}",
+                        results.len() + 1,
+                        failure.message
+                    );
+                    return Ok(send_failure(failure, &results));
+                }
+            };
+            let stop = is_failure_outcome(result.outcome);
+            results.push(command_result_for_detail(result, result_detail));
+            if stop {
+                break;
+            }
         }
-        let results: Vec<_> = results
-            .into_iter()
-            .map(|result| command_result_for_detail(result, result_detail))
-            .collect();
-        Ok(SendOutput {
-            line_count: results.len(),
+        let msgid = match results.as_slice() {
+            [result] if result.acknowledged => {
+                let messages = crate::irc::playback::logical_messages(&result.replies);
+                match messages.as_slice() {
+                    [echo] if echo.command.eq_ignore_ascii_case(&result.command) => echo
+                        .tag_value("msgid")
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Ok(send_tool_result(SendOutput {
+            line_count: batch_lines.unwrap_or(results.len()),
             results,
-        })
+            msgid,
+        }))
+    }
+
+    async fn search(&self, input: SearchInput) -> Result<SearchOutput, GatewayError> {
+        let snapshot = self.gateway.snapshot(&input.agent_id).await?;
+        for capability in ["soju.im/search", "batch", "labeled-response"] {
+            require_capability(&snapshot, capability, "irc.search")?;
+        }
+        let channel = casefold_target(&snapshot, input.channel.as_str());
+        if !snapshot
+            .state
+            .channels
+            .get(&channel)
+            .is_some_and(|state| state.joined)
+        {
+            return Err(GatewayError::InvalidMessage(
+                "search requires a joined channel".into(),
+            ));
+        }
+        let message = search_message(&input, self.gateway.config().limits.max_event_page_size)?;
+        let mut result = self
+            .execute(
+                &input.agent_id,
+                message,
+                CompletionMode::Auto,
+                input.timeout_ms,
+            )
+            .await?;
+        let events = self
+            .playback_events(&input.agent_id, snapshot.journal.latest, &result, false)
+            .await?;
+        // A renamed channel can retain messages under its historical name.
+        let messages = events
+            .iter()
+            .filter_map(chat_message)
+            .filter(|message| crate::irc::target::ChannelName::new(message.target.as_str()).is_ok())
+            .take(input.limit)
+            .collect();
+        if result.outcome == CommandOutcome::Completed {
+            result = history_command_result_for_detail(result, ToolResultDetail::Compact);
+        }
+        Ok(SearchOutput { result, messages })
+    }
+
+    // Read the journal, not the command's diagnostic reply sample. A single
+    // multiline hit can use many of the collector's bounded wire slots.
+    async fn playback_events(
+        &self,
+        agent: &AgentId,
+        before: EventCursor,
+        result: &CommandResult,
+        include_non_messages: bool,
+    ) -> Result<Vec<IrcEvent>, GatewayError> {
+        if is_failure_outcome(result.outcome) {
+            return Ok(Vec::new());
+        }
+        let filter = EventFilter {
+            command_id: Some(result.command_id.as_str().to_owned()),
+            origin: Some(EventOrigin::History),
+            verbosity: Some(EventVerbosity::Semantic),
+            ..EventFilter::default()
+        };
+        let mut cursor = before;
+        let mut events = Vec::new();
+        loop {
+            let page = self
+                .gateway
+                .read_events(
+                    agent,
+                    Some(cursor),
+                    self.gateway.config().limits.max_event_page_size,
+                    Duration::ZERO,
+                    filter.clone(),
+                )
+                .await?;
+            if page.status != CursorStatus::Current {
+                return Err(GatewayError::ResourceLimit(
+                    "playback exceeded the retained event window; request fewer messages".into(),
+                ));
+            }
+            events.extend(page.events.into_iter().filter(|event| {
+                if event.wire.as_ref().is_some_and(|line| {
+                    line.tags
+                        .iter()
+                        .any(|tag| tag.key == "draft/chathistory-context")
+                }) {
+                    return false;
+                }
+                include_non_messages
+                    || matches!(
+                        event.class,
+                        EventClass::MessageChannel
+                            | EventClass::MessagePrivate
+                            | EventClass::MessageAction
+                            | EventClass::MessageNotice
+                            | EventClass::MessageTagged
+                    )
+            }));
+            if !page.has_more {
+                return Ok(events);
+            }
+            cursor = page.next_cursor;
+        }
     }
 
     /// Read history, reporting the phases a caller cannot otherwise see.
@@ -2437,6 +2606,11 @@ impl IrcMcpService {
     ) -> Result<HistoryOutput, GatewayError> {
         crate::mcp::progress::report(progress, 1, "Checking history availability.").await;
         let snapshot = self.gateway.snapshot(&input.agent_id).await?;
+        if input.result_detail == HistoryDetail::Messages && input.include_non_message_events {
+            return Err(GatewayError::InvalidMessage(
+                "message-only history cannot include state events".into(),
+            ));
+        }
         let native = capability_active(&snapshot, "chathistory");
         let legacy = snapshot.protocol.commands.contains_key("HISTORY");
         let (availability, message) = if native {
@@ -2456,6 +2630,7 @@ impl IrcMcpService {
             return Ok(HistoryOutput {
                 availability: HistoryAvailability::Unavailable,
                 result: None,
+                messages: (input.result_detail == HistoryDetail::Messages).then(Vec::new),
                 events: Vec::new(),
                 result_detail: input.result_detail,
             });
@@ -2471,50 +2646,50 @@ impl IrcMcpService {
             )
             .await?;
         let mut events = self
-            .gateway
-            .read_events(
+            .playback_events(
                 &input.agent_id,
-                Some(before),
-                self.gateway.config().limits.max_event_page_size,
-                Duration::ZERO,
-                EventFilter {
-                    command_id: Some(result.command_id.as_str().to_owned()),
-                    origin: Some(EventOrigin::History),
-                    ..EventFilter::default()
-                },
+                before,
+                &result,
+                input.include_non_message_events,
             )
-            .await?
-            .events;
-        if !input.include_non_message_events {
-            events.retain(|event| {
-                matches!(
-                    event.class,
-                    EventClass::MessageChannel
-                        | EventClass::MessagePrivate
-                        | EventClass::MessageAction
-                        | EventClass::MessageNotice
-                        | EventClass::MessageTagged
-                )
-            });
-        }
-        events.truncate(input.limit);
+            .await?;
+        let messages = if input.result_detail == HistoryDetail::Messages {
+            let records = events
+                .iter()
+                .filter_map(chat_message)
+                .take(input.limit)
+                .collect::<Vec<_>>();
+            events.clear();
+            Some(records)
+        } else {
+            events.truncate(input.limit);
+            None
+        };
         crate::mcp::progress::report(
             progress,
             HISTORY_PROGRESS_TOTAL,
-            format!("Collected {} history records.", events.len()),
+            format!(
+                "Collected {} history records.",
+                messages.as_ref().map_or(events.len(), Vec::len)
+            ),
         )
         .await;
         let failure = is_failure_outcome(result.outcome);
         let result_detail = if failure {
-            ToolResultDetail::Full
+            HistoryDetail::Full
         } else {
             input.result_detail
         };
-        let result = history_command_result_for_detail(result, result_detail);
+        let result = if result_detail == HistoryDetail::Full {
+            result
+        } else {
+            history_command_result_for_detail(result, ToolResultDetail::Compact)
+        };
         Ok(HistoryOutput {
             availability,
             result: Some(result),
             events,
+            messages,
             result_detail,
         })
     }
@@ -4166,48 +4341,42 @@ fn query_message(query: Query) -> Result<OutboundMessage, GatewayError> {
 /// failure. Their `msgid`s are what the caller now owns — to quote, to redact,
 /// or to answer for — and this result is the only place it can learn them.
 fn send_tool_result(output: SendOutput) -> CallToolResult {
-    let failed = output
-        .results
-        .iter()
-        .find(|result| !is_delivered(result))
-        .map(|result| CommandFailure {
-            outcome: result.outcome,
-            result: result.clone(),
-        });
+    let failed = output.results.iter().find_map(command_failure);
     let summary = send_result_summary(
         output.line_count,
         failed.as_ref().map(|failure| failure.outcome),
+        has_unconfirmed(&output.results),
     );
     match failed {
-        Some(failure) => failure_result(
-            ToolFailure::from_command(failure.outcome, summary, failure.result)
-                .with_delivered_lines(delivered_lines(&output)),
+        Some(failure) => send_failure(
+            ToolFailure::from_command(failure.outcome, summary, failure.result),
+            &output.results,
         ),
         None => tool_success(summary, &output),
     }
 }
 
-/// Whether one written line reached the server, as far as correlation can tell.
-///
-/// Exactly the complement of [`is_failure_outcome`], said once so the two can
-/// never disagree about `sent_unconfirmed`: that line went out and the server
-/// simply does not echo it, so the caller owns it as much as an acknowledged
-/// one.
-fn is_delivered(result: &CommandResult) -> bool {
-    !is_failure_outcome(result.outcome)
+fn has_unconfirmed(results: &[CommandResult]) -> bool {
+    results
+        .iter()
+        .any(|result| result.outcome == CommandOutcome::SentUnconfirmed)
 }
 
-/// The lines of one logical message that did reach the server.
-///
-/// Not merely the ones before the failure: a later line can be written after an
-/// earlier one is refused, and it is just as public.
-fn delivered_lines(output: &SendOutput) -> Vec<CommandResult> {
-    output
-        .results
+fn send_failure(mut failure: ToolFailure, results: &[CommandResult]) -> CallToolResult {
+    if results.iter().any(|result| result.written) {
+        failure.retriable = false;
+    }
+    if has_unconfirmed(results) {
+        failure
+            .message
+            .push_str(" Earlier writes remain unconfirmed.");
+    }
+    let delivered = results
         .iter()
-        .filter(|result| is_delivered(result))
+        .filter(|result| result.outcome == CommandOutcome::Completed && result.acknowledged)
         .cloned()
-        .collect()
+        .collect();
+    failure_result(failure.with_delivered_lines(delivered))
 }
 
 /// Classify one correlated exchange, keeping it whole only when it failed.
@@ -4391,7 +4560,20 @@ fn build_send_messages(
     relay_prefix_bytes: usize,
     max_message_bytes: usize,
     max_message_parts: usize,
-) -> Result<Vec<OutboundMessage>, GatewayError> {
+    limits: Option<crate::irc::multiline::Limits>,
+) -> Result<(Vec<OutboundMessage>, Option<crate::irc::multiline::Batch>), GatewayError> {
+    if input.tags.iter().any(|tag| tag.key == "msgid") {
+        return Err(GatewayError::InvalidMessage(
+            "msgid must be assigned by the server".into(),
+        ));
+    }
+    let require_batch = matches!(input.multiline, MultilinePolicy::Require);
+    let batchable = matches!(input.kind, SendKind::Privmsg | SendKind::Notice);
+    if require_batch && !batchable {
+        return Err(GatewayError::InvalidMessage(
+            "multiline requires PRIVMSG or NOTICE".into(),
+        ));
+    }
     let command = match input.kind {
         SendKind::Privmsg | SendKind::Action => "PRIVMSG",
         SendKind::Notice => "NOTICE",
@@ -4412,7 +4594,7 @@ fn build_send_messages(
         message
             .encode(crate::irc::wire::LineBudget::with_body(max_body_bytes))
             .map_err(|error| GatewayError::InvalidMessage(error.to_string()))?;
-        return Ok(vec![message]);
+        return Ok((vec![message], None));
     }
     let text = input.text.as_deref().ok_or_else(|| {
         GatewayError::InvalidMessage("text is required for this send kind".into())
@@ -4440,23 +4622,38 @@ fn build_send_messages(
         .ok_or_else(|| {
             GatewayError::InvalidMessage("target leaves no room for message text".into())
         })?;
-    let chunks = if text.len() <= available {
+    let needs_batch = text.len() > available || text.contains('\n');
+    if require_batch
+        || (batchable && needs_batch && matches!(input.multiline, MultilinePolicy::Prefer))
+    {
+        if let Some(batch) = limits.and_then(|limits| {
+            crate::irc::multiline::Batch::plan(text, available, max_message_parts, limits)
+        }) {
+            return Ok((vec![template.with_trailing(text)], Some(batch)));
+        }
+        if require_batch || input.require_echo {
+            return Err(GatewayError::InvalidMessage(
+                "draft/multiline is unavailable or the message exceeds its limits".into(),
+            ));
+        }
+    }
+    let chunks = if !needs_batch {
         vec![text.to_owned()]
+    } else if input.require_echo || matches!(input.multiline, MultilinePolicy::RejectIfTooLong) {
+        return Err(GatewayError::InvalidMessage(
+            "message does not fit one IRC line and splitting is disabled".into(),
+        ));
     } else {
-        match input.multiline {
-            MultilinePolicy::Prefer | MultilinePolicy::Split => split_utf8(text, available)?,
-            MultilinePolicy::Require => {
+        let mut chunks = Vec::new();
+        for line in text.split('\n') {
+            if line.is_empty() {
                 return Err(GatewayError::InvalidMessage(
-                    "message is overlong and IRCv3 multiline is not negotiated".into(),
+                    "preserving blank lines requires draft/multiline".into(),
                 ));
             }
-            MultilinePolicy::RejectIfTooLong => {
-                return Err(GatewayError::InvalidMessage(format!(
-                    "message is {} bytes but only {available} fit",
-                    text.len()
-                )));
-            }
+            chunks.extend(split_utf8(line, available)?);
         }
+        chunks
     };
     if chunks.len() > max_message_parts {
         return Err(GatewayError::ResourceLimit(format!(
@@ -4464,7 +4661,7 @@ fn build_send_messages(
             chunks.len()
         )));
     }
-    chunks
+    let messages = chunks
         .into_iter()
         .map(|chunk| {
             let trailing = if matches!(input.kind, SendKind::Action) {
@@ -4479,7 +4676,8 @@ fn build_send_messages(
                 .map_err(|error| GatewayError::InvalidMessage(error.to_string()))?;
             Ok(message)
         })
-        .collect()
+        .collect::<Result<_, GatewayError>>()?;
+    Ok((messages, None))
 }
 
 fn message_tags(input: &SendInput) -> Vec<Tag> {
@@ -4539,6 +4737,64 @@ fn word_boundary(chunk: &str) -> Option<usize> {
         .find(|(_, c)| c.is_whitespace())?;
     let end = index + character.len_utf8();
     (end > floor).then_some(end)
+}
+
+fn chat_message(event: &IrcEvent) -> Option<ChatMessage> {
+    use crate::irc::semantic::SemanticEvent;
+    let EventPayload::Irc(projection) = event.semantic.as_ref()? else {
+        return None;
+    };
+    let (source, text) = match &projection.event {
+        SemanticEvent::MessageChannel { source, text, .. }
+        | SemanticEvent::MessagePrivate { source, text, .. }
+        | SemanticEvent::MessageAction { source, text, .. }
+        | SemanticEvent::MessageNotice { source, text, .. } => (source, text),
+        _ => return None,
+    };
+    Some(ChatMessage {
+        msgid: projection.msgid.clone(),
+        reply_to: projection.reply_to.clone(),
+        at: event.server_time,
+        account: source.account.clone(),
+        source: source.name.clone(),
+        class: event.class,
+        target: event.target.clone()?,
+        text: text.clone(),
+    })
+}
+
+fn search_message(input: &SearchInput, max_limit: usize) -> Result<OutboundMessage, GatewayError> {
+    use crate::irc::wire::escape_tag_value;
+    if !(1..=max_limit).contains(&input.limit)
+        || input.text.trim().is_empty()
+        || input.text.contains(['\0', '\r', '\n'])
+    {
+        return Err(GatewayError::InvalidMessage(format!(
+            "search needs non-empty, single-line text and a limit in 1..={max_limit}"
+        )));
+    }
+    if let (Some(after), Some(before)) = (input.after, input.before)
+        && after >= before
+    {
+        return Err(GatewayError::InvalidMessage(
+            "after must precede before".into(),
+        ));
+    }
+    let mut attrs = String::from("in=");
+    escape_tag_value(input.channel.as_str(), &mut attrs);
+    if let Some(from) = &input.from {
+        attrs.push_str(";from=");
+        escape_tag_value(from.as_str(), &mut attrs);
+    }
+    for (name, value) in [("after", input.after), ("before", input.before)] {
+        if let Some(time) = value {
+            attrs.push_str(&format!(";{name}={time}"));
+        }
+    }
+    attrs.push_str(";text=");
+    escape_tag_value(&input.text, &mut attrs);
+    attrs.push_str(&format!(";limit={}", input.limit));
+    Ok(OutboundMessage::new("SEARCH", vec![attrs]))
 }
 
 fn history_message(
@@ -4812,11 +5068,18 @@ fn history_command_result_for_detail(
     result
 }
 
-fn send_result_summary(line_count: usize, failure: Option<CommandOutcome>) -> String {
-    failure.map_or_else(
-        || format!("Sent {line_count} IRC line(s)."),
-        |outcome| format!("IRC send failed after processing {line_count} line(s): {outcome:?}."),
-    )
+fn send_result_summary(
+    line_count: usize,
+    failure: Option<CommandOutcome>,
+    unconfirmed: bool,
+) -> String {
+    match failure {
+        Some(outcome) => {
+            format!("IRC send failed after processing {line_count} line(s): {outcome:?}.")
+        }
+        None if unconfirmed => format!("Wrote {line_count} IRC line(s); delivery unconfirmed."),
+        None => format!("Sent {line_count} IRC line(s)."),
+    }
 }
 
 fn history_result_summary(failure: Option<CommandOutcome>) -> String {
@@ -5195,6 +5458,26 @@ mod tests {
         assert!(!silent.request_metadata_complete);
         assert!(silent.extensions.is_empty());
         assert!(!silent.form_elicitation);
+    }
+
+    #[test]
+    fn search_values_cannot_change_the_selected_channel() {
+        let mut input: SearchInput = serde_json::from_value(serde_json::json!({
+            "agent_id": AgentId::new(), "channel": "#team", "from": "Ada",
+            "text": "two words;in=peer\\test", "limit": 8,
+            "after": "2026-10-10T01:00:00+01:00"
+        }))
+        .unwrap();
+        let message = search_message(&input, 100).unwrap();
+        assert_eq!(
+            message.params,
+            [
+                r"in=#team;from=Ada;after=2026-10-10T00:00:00.000Z;text=two\swords\:in=peer\\test;limit=8"
+            ]
+        );
+        assert!(search_message(&input, 7).is_err());
+        input.text = "\n".into();
+        assert!(search_message(&input, 100).is_err());
     }
 
     #[test]
@@ -5771,18 +6054,19 @@ mod tests {
             tags: Vec::new(),
             reply_to: None,
             multiline: MultilinePolicy::Prefer,
+            require_echo: false,
             timeout_ms: 1_000,
             result_detail: ToolResultDetail::Full,
         };
         assert!(matches!(
-            build_send_messages(&tagmsg, 512, 0, 512, 1),
+            build_send_messages(&tagmsg, 512, 0, 512, 1, None),
             Err(GatewayError::InvalidMessage(_))
         ));
         let empty = SendInput {
             text: None,
             ..tagmsg
         };
-        assert!(build_send_messages(&empty, 512, 0, 512, 1).is_ok());
+        assert!(build_send_messages(&empty, 512, 0, 512, 1, None).is_ok());
     }
 
     #[test]
@@ -5926,7 +6210,7 @@ mod tests {
 
     #[test]
     fn rejected_send_and_history_summaries_are_not_success_phrased() {
-        let send = send_result_summary(1, Some(CommandOutcome::Rejected));
+        let send = send_result_summary(1, Some(CommandOutcome::Rejected), false);
         assert_eq!(
             send,
             "IRC send failed after processing 1 line(s): Rejected."
@@ -5959,6 +6243,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unconfirmed_writes_are_successful_but_never_reported_as_delivered() {
+        let mut written = command_result_with(&[]);
+        written.outcome = CommandOutcome::SentUnconfirmed;
+        written.acknowledged = false;
+        let success = send_tool_result(SendOutput {
+            msgid: None,
+            line_count: 1,
+            results: vec![written.clone()],
+        });
+        assert_ne!(success.is_error, Some(true));
+        let summary = &success.content[0].as_text().unwrap().text;
+        assert!(summary.contains("unconfirmed"));
+        assert!(!summary.contains("Sent"));
+        let mut stopped = command_result_with(&[]);
+        stopped.outcome = CommandOutcome::NotWritten;
+        stopped.written = false;
+        stopped.acknowledged = false;
+        stopped.retriable = true;
+        let failed = send_tool_result(SendOutput {
+            msgid: None,
+            line_count: 2,
+            results: vec![written, stopped],
+        });
+        let response = failed.structured_content.unwrap();
+        let error = &response["error"];
+        assert_eq!(error["retriable"], false);
+        assert!(error.get("delivered_lines").is_none());
+        assert!(error["message"].as_str().unwrap().contains("unconfirmed"));
+    }
+
+    #[test]
+    fn an_interrupted_split_keeps_prior_confirmed_results() {
+        let previous = command_result_with(&[b"@msgid=m :Me!u@h PRIVMSG #chat :one"]);
+        let failure =
+            ToolFailure::from_error(&GatewayError::NotConnected(previous.agent_id.clone()));
+        let result = send_failure(failure, &[previous]);
+        let response = result.structured_content.unwrap();
+        let error = &response["error"];
+        assert_eq!(error["kind"], "not_connected");
+        assert_eq!(error["retriable"], false);
+        assert_eq!(
+            error["delivered_lines"][0]["replies"][0]["tags"][0]["value"],
+            "m"
+        );
+    }
+
     /// A message that became several lines can fail after some of them were
     /// already relayed. Those lines are public, and their ids are the only
     /// handle the caller has on what it has now said — so reporting the
@@ -5975,6 +6306,7 @@ mod tests {
         refused.outcome = CommandOutcome::Rejected;
 
         let result = send_tool_result(SendOutput {
+            msgid: None,
             line_count: 2,
             results: vec![delivered, refused],
         });
@@ -5995,6 +6327,7 @@ mod tests {
         // A send that lost nothing carries nothing: the field is for the one
         // situation that needs it.
         let clean = send_tool_result(SendOutput {
+            msgid: None,
             line_count: 1,
             results: vec![command_result_with(&[])],
         });
@@ -6088,15 +6421,67 @@ mod tests {
             tags: Vec::new(),
             reply_to: Some("message-id".into()),
             multiline: MultilinePolicy::Split,
+            require_echo: false,
             timeout_ms: 1_000,
             result_detail: ToolResultDetail::Full,
         };
-        let messages = build_send_messages(&input, 512, 0, 5, 1).expect("message");
+        let messages = build_send_messages(&input, 512, 0, 5, 1, None)
+            .expect("message")
+            .0;
         assert_eq!(messages[0].tags[0].key, "+reply");
         assert!(matches!(
-            build_send_messages(&input, 512, 4, 4, 1),
+            build_send_messages(&input, 512, 4, 4, 1, None),
             Err(GatewayError::ResourceLimit(_))
         ));
+    }
+
+    #[test]
+    fn send_policy_never_splits_a_required_batch_or_a_strict_echo() {
+        use crate::irc::{
+            capabilities::{CapabilityNegotiator, CompatibilityCatalog},
+            multiline::Limits,
+            wire::WireMessage,
+        };
+        let mut capabilities = CapabilityNegotiator::new();
+        let mut catalog = CompatibilityCatalog::default();
+        for line in [
+            ":server CAP * LS :draft/multiline=max-bytes=24,max-lines=3 batch",
+            ":server CAP * ACK :draft/multiline batch",
+        ] {
+            capabilities.apply(&WireMessage::parse(line.into()).unwrap());
+        }
+        capabilities.publish_into(&mut catalog);
+        let limits = Limits::negotiated(&catalog);
+        let mut input: SendInput = serde_json::from_value(serde_json::json!({
+            "agent_id": crate::agent::AgentId::new().as_str(),
+            "target": "#chat", "kind": "notice", "text": "a\n\nb"
+        }))
+        .unwrap();
+        assert!(!input.require_echo);
+        let plan = |input: &SendInput| build_send_messages(input, 512, 0, 1024, 8, limits);
+        let (messages, batch) = plan(&input).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].command, "NOTICE");
+        assert_eq!(batch.unwrap().line_count(), 3);
+        assert!(build_send_messages(&input, 512, 0, 1024, 8, None).is_err());
+        input.multiline = MultilinePolicy::Require;
+        input.text = Some("short".into());
+        assert!(plan(&input).unwrap().1.is_some());
+        assert!(build_send_messages(&input, 512, 0, 1024, 8, None).is_err());
+        input.text = Some("a\nb\nc\nd".into());
+        assert!(plan(&input).is_err());
+        input.multiline = MultilinePolicy::Prefer;
+        assert_eq!(plan(&input).unwrap().0.len(), 4);
+        input.require_echo = true;
+        assert!(plan(&input).is_err());
+        input.text = Some("a\nb".into());
+        assert!(plan(&input).unwrap().1.is_some());
+        input.multiline = MultilinePolicy::Split;
+        assert!(plan(&input).is_err());
+        input.require_echo = false;
+        assert_eq!(plan(&input).unwrap().0.len(), 2);
+        input.multiline = MultilinePolicy::RejectIfTooLong;
+        assert!(plan(&input).is_err());
     }
 
     /// Bytes the relayed line spends outside the message text itself.
@@ -6119,6 +6504,7 @@ mod tests {
             tags: Vec::new(),
             reply_to: None,
             multiline: MultilinePolicy::Split,
+            require_echo: false,
             timeout_ms: 1_000,
             result_detail: ToolResultDetail::Full,
         };
@@ -6126,11 +6512,15 @@ mod tests {
         // Without the reservation this text fits one line, which is exactly how
         // the tail used to be lost: 463 bytes clears the 492-byte prefix-less
         // budget, then the relayed line overruns 512 and the server trims it.
-        let unreserved = build_send_messages(&input, 512, 0, 64 * 1024, 256).expect("unreserved");
+        let unreserved = build_send_messages(&input, 512, 0, 64 * 1024, 256, None)
+            .expect("unreserved")
+            .0;
         assert_eq!(unreserved.len(), 1);
         assert!(relayed_overhead(prefix, target) + text.len() > 512);
 
-        let messages = build_send_messages(&input, 512, reservation, 64 * 1024, 256).expect("send");
+        let messages = build_send_messages(&input, 512, reservation, 64 * 1024, 256, None)
+            .expect("send")
+            .0;
         assert_eq!(messages.len(), 2);
         let carried: String = messages
             .iter()
@@ -6158,11 +6548,13 @@ mod tests {
             tags: Vec::new(),
             reply_to: None,
             multiline: MultilinePolicy::Split,
+            require_echo: false,
             timeout_ms: 1_000,
             result_detail: ToolResultDetail::Full,
         };
-        let messages =
-            build_send_messages(&input, 512, prefix.len() + 4, 64 * 1024, 256).expect("send");
+        let messages = build_send_messages(&input, 512, prefix.len() + 4, 64 * 1024, 256, None)
+            .expect("send")
+            .0;
         for message in &messages {
             let body = message.trailing.as_deref().expect("trailing").len();
             assert!(relayed_overhead(prefix, target) + body <= 512);
@@ -6179,11 +6571,12 @@ mod tests {
             tags: Vec::new(),
             reply_to: None,
             multiline: MultilinePolicy::Split,
+            require_echo: false,
             timeout_ms: 1_000,
             result_detail: ToolResultDetail::Full,
         };
         assert!(matches!(
-            build_send_messages(&input, 512, 512, 64 * 1024, 256),
+            build_send_messages(&input, 512, 512, 64 * 1024, 256, None),
             Err(GatewayError::InvalidMessage(_))
         ));
     }

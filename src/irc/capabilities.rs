@@ -335,8 +335,10 @@ pub enum NegotiationPhase {
     Listing,
     /// A `CAP REQ` is outstanding.
     AwaitingAck,
-    /// SASL is in progress; `CAP END` waits for it.
+    /// Waiting for the SASL challenge, or bootstrapping the account first.
     Authenticating,
+    /// A credential payload has been requested; wait for its result.
+    AwaitingSaslResult,
     /// `CAP END` has been called for; later `CAP NEW` does not repeat it.
     Complete,
 }
@@ -344,10 +346,12 @@ pub enum NegotiationPhase {
 /// Capabilities this gateway will request when a server advertises them.
 ///
 /// Unlisted capabilities remain observed but unnegotiated. `sasl` is requested
-/// separately according to [`SaslPolicy`]; `multiline` is not supported.
+/// separately according to [`SaslPolicy`].
 pub const IMPLEMENTED_CAPABILITIES: &[&str] = &[
     "batch",
     "draft/chathistory",
+    "draft/multiline",
+    "soju.im/search",
     "draft/message-redaction",
     "draft/read-marker",
     "cap-notify",
@@ -375,6 +379,7 @@ pub struct CapabilityNegotiator {
     outstanding: BTreeSet<String>,
     phase: NegotiationPhase,
     sasl: SaslPolicy,
+    bootstrap: bool,
     ls_complete: bool,
 }
 
@@ -390,6 +395,31 @@ impl CapabilityNegotiator {
             sasl,
             ..Self::default()
         }
+    }
+
+    /// Request pre-connect account registration only on an explicit bootstrap attempt.
+    pub fn with_bootstrap(mut self, bootstrap: bool) -> Self {
+        self.bootstrap = bootstrap;
+        self
+    }
+
+    /// Whether a configured name can be registered without an e-mail before CAP END.
+    pub fn can_register_account(&self) -> bool {
+        self.catalog_entries.values().any(|entry| {
+            entry.feature == "account-registration"
+                && entry.status == CapabilityStatus::Negotiated
+                && entry.value.as_deref().is_some_and(|options| {
+                    let mut keys = options.split(',');
+                    keys.clone().any(|key| key == "before-connect")
+                        && keys.clone().any(|key| key == "custom-account-name")
+                        && !keys.any(|key| key == "email-required")
+                })
+        })
+    }
+
+    /// REGISTER SUCCESS also logged us in; starting SASL now would be a second login.
+    pub fn account_registered(&mut self) {
+        self.phase = NegotiationPhase::Complete;
     }
 
     /// How far registration-time negotiation has progressed.
@@ -527,22 +557,23 @@ impl CapabilityNegotiator {
             .map(String::as_str)
             .or(message.trailing.as_deref());
         if challenge == Some("+") {
+            self.phase = NegotiationPhase::AwaitingSaslResult;
             CapabilityAction::SendAuthenticationPayload
         } else {
             CapabilityAction::None
         }
     }
 
-    /// SASL result numerics end the authentication step either way.
-    ///
-    /// Failure still ends capability negotiation so registration can continue
-    /// as a guest.
+    /// Only a success following the payload can complete SASL.
     fn apply_numeric(&mut self, numeric: u16) -> CapabilityAction {
-        if self.phase != NegotiationPhase::Authenticating {
+        if !matches!(
+            self.phase,
+            NegotiationPhase::Authenticating | NegotiationPhase::AwaitingSaslResult
+        ) {
             return CapabilityAction::None;
         }
         match numeric {
-            903 => {
+            903 if self.phase == NegotiationPhase::AwaitingSaslResult => {
                 self.phase = NegotiationPhase::Complete;
                 CapabilityAction::EndNegotiation
             }
@@ -609,6 +640,9 @@ impl CapabilityNegotiator {
 
     /// Whether this connection wants a capability, including configured SASL.
     fn wants(&self, capability: &str) -> bool {
+        if FeatureId::of(capability) == "account-registration" {
+            return self.bootstrap && self.phase == NegotiationPhase::Listing;
+        }
         if FeatureId::of(capability) == "sasl" {
             let advertised = self
                 .catalog_entries
@@ -675,8 +709,7 @@ pub enum CapabilityAction {
     Authenticate(SaslMechanism),
     /// Send the base64 credential payload for the challenge.
     SendAuthenticationPayload,
-    /// Authentication failed; report it and send `CAP END` to proceed as a
-    /// guest rather than stalling in registration.
+    /// Authentication failed; a configured identity must not continue as a guest.
     AuthenticationFailed {
         /// SASL failure numeric the server sent.
         numeric: u16,
@@ -953,7 +986,40 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_authentication_still_reaches_cap_end() {
+    fn account_registration_requires_ack_and_noninteractive_options() {
+        for (options, supported) in [
+            ("before-connect,custom-account-name", true),
+            ("before-connect,custom-account-name,email-required", false),
+            ("custom-account-name", false),
+            ("before-connect", false),
+        ] {
+            let mut caps =
+                CapabilityNegotiator::with_sasl(SaslPolicy::Authenticate(SaslMechanism::Plain))
+                    .with_bootstrap(true);
+            caps.apply(&parse(&format!(
+                ":s CAP * LS :sasl draft/account-registration={options}"
+            )));
+            assert!(!caps.can_register_account());
+            caps.apply(&parse(":s CAP * ACK :sasl draft/account-registration"));
+            assert_eq!(caps.can_register_account(), supported);
+        }
+    }
+
+    #[test]
+    fn sasl_success_before_challenge_does_not_authenticate() {
+        let mut caps =
+            CapabilityNegotiator::with_sasl(SaslPolicy::Authenticate(SaslMechanism::Plain));
+        caps.apply(&parse(":s CAP * LS :sasl"));
+        caps.apply(&parse(":s CAP * ACK :sasl"));
+        assert_eq!(
+            caps.apply(&parse(":s 903 * :Success")),
+            CapabilityAction::None
+        );
+        assert!(!caps.is_complete());
+    }
+
+    #[test]
+    fn a_failed_authentication_ends_negotiation() {
         let mut negotiator =
             CapabilityNegotiator::with_sasl(SaslPolicy::Authenticate(SaslMechanism::Plain));
         negotiator.apply(&parse(":server CAP * LS :sasl"));
@@ -981,16 +1047,17 @@ mod tests {
     }
 
     #[test]
-    fn chathistory_is_requested_but_multiline_is_not() {
+    fn requests_supported_playback_extensions() {
         let mut negotiator = CapabilityNegotiator::new();
         let action = negotiator.apply(&parse(
-            ":server CAP * LS :draft/chathistory draft/multiline batch",
+            ":server CAP * LS :draft/chathistory draft/multiline=max-bytes=4096 soju.im/search batch",
         ));
         let CapabilityAction::Request(request) = action else {
             panic!("expected a request");
         };
         assert!(request.contains(&"draft/chathistory".to_owned()));
-        assert!(!request.contains(&"draft/multiline".to_owned()));
+        assert!(request.contains(&"draft/multiline".to_owned()));
+        assert!(request.contains(&"soju.im/search".to_owned()));
     }
 
     #[test]
